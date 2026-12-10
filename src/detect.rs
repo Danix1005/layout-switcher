@@ -38,6 +38,8 @@ const NOISE_RANK: u32 = 20_000;
 /// Виправлення посеред слова: щонайменше стільки літер (менше — надто часто збігається випадково) і не більше
 /// стільки (довге слово, яке досі «не впізнали», нехай перевірить пробіл).
 const EARLY_MIN: usize = 3;
+/// Посеред тексту тієї ж мови (вкраплене слово) — щонайменше стільки літер.
+const EARLY_MIN_CTX: usize = 4;
 const EARLY_MAX: usize = 12;
 /// Скільки слів з однаковим початком переглядати, шукаючи частотне (щоб не гальмувати хук).
 const EARLY_SCAN: usize = 400;
@@ -69,7 +71,7 @@ const SHORT_EN: &[&str] = &[
     "up", "at", "oh", "as", "an", "us", "or", "by", "am", "ok", "hi", "ah", "um",
     // ІТ-скорочення: не конвертуємо їх, а набрані в UK-розкладці перетворюємо назад
     "tv", "pc", "ip", "id", "os", "ui", "ux", "vm", "qa", "hr", "pr", "ap", "ac", "dc", "cd", "ci",
-    "js", "ts", "rm", "ls", "cp", "mv", "cv", "nm", "rx", "tx", "gw", "fw", "hw", "sw",
+    "js", "ts", "rm", "ls", "cp", "mv", "cv", "nm", "rx", "tx", "gw", "fw", "hw", "sw", "ai",
 ];
 /// Пари (укр., англ.) на одних клавішах, де обидва варіанти — справжні слова. Перевіряється тестом.
 #[cfg(test)]
@@ -280,6 +282,26 @@ impl Dicts {
         }
     }
 
+    /// Інше прочитання — «слово», але таке виправлення неправдоподібне:
+    /// - англійське з непарною дужкою на краю (дужка — це українська літера: «всії» -> `dcs]`);
+    /// - українське, якого нема в морфологічному словнику (лише в шумному частотному списку), а набране — ім'я з
+    ///   великої літери (`Evhen` -> «Умрут»): імена латиницею частіше за випадкові збіги з шумом.
+    fn implausible_target(&self, keys: &[Key], cur: Lang, converted: &str, as_conv: &str) -> bool {
+        match cur.other() {
+            Lang::En => {
+                let opens = converted.matches(['[', '{']).count();
+                let closes = converted.matches([']', '}']).count();
+                opens != closes
+            }
+            Lang::Uk => {
+                let typed = render(keys, cur);
+                let mut letters = typed.chars().filter(|c| c.is_alphabetic());
+                let name = letters.next().is_some_and(char::is_uppercase) && letters.all(char::is_lowercase);
+                name && self.forms.is_some() && !self.solid(Lang::Uk, as_conv)
+            }
+        }
+    }
+
     /// Частотний ранг слова у списку своєї мови (0 = найчастіше); `None` — слова в частотному списку нема
     /// (воно може бути відоме лише з морфологічного індексу).
     pub fn freq_rank(&self, lang: Lang, word: &str) -> Option<u32> {
@@ -412,7 +434,7 @@ impl Dicts {
         let conv_ok = match nc {
             0 | 1 => false,
             2 => self.short_has(to, &as_conv),
-            _ => self.target(to, &as_conv),
+            _ => self.target(to, &as_conv) && !self.implausible_target(keys, cur, &converted, &as_conv),
         };
         match (typed_known, conv_ok) {
             (false, true) => Verdict::Fix(Fix { text: converted, to }),
@@ -502,13 +524,25 @@ impl Dicts {
             .any(|(w, &r)| self.is_explicit(lang, w) || (r < limit && self.solid(lang, w)))
     }
 
+    /// Чи починається з `prefix` слово, додане явно: вивчене, особисте чи ІТ-термін.
+    pub fn has_explicit_prefix(&self, lang: Lang, prefix: &str) -> bool {
+        let map = match lang {
+            Lang::En => &self.en,
+            Lang::Uk => &self.uk,
+        };
+        map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(w, _)| w.starts_with(prefix))
+            .take(EARLY_SCAN)
+            .any(|(w, _)| self.is_explicit(lang, w))
+    }
+
     /// Слово ще набирається, а вже видно, що не в тій розкладці: з набраних літер не починається жодне слово
     /// мови `cur` (`ghb…`), зате в іншій це початок частого слова («при…»). Тоді перемикаємо розкладку одразу —
     /// решту слова людина набере вже правильно. Повертає, чим замінити набране (без правил для розділових
     /// знаків на краях: слово ще не скінчилось). `ctx` — мова останніх слів: якщо це `cur`, а слово схоже на
     /// іншу мову — це «вкраплене» слово (англійський термін в українському тексті), його виправить пробіл.
     pub fn early_fix(&self, keys: &[Key], cur: Lang, ctx: Option<Lang>) -> Option<Fix> {
-        if keys.len() < EARLY_MIN || keys.len() > EARLY_MAX || ctx == Some(cur) {
+        if keys.len() < EARLY_MIN || keys.len() > EARLY_MAX {
             return None;
         }
         // Початок — ряд клавіш підряд (`ghj`, `vbn`): так починається й «про…», але й перевірка клавіатури
@@ -536,7 +570,18 @@ impl Dicts {
         }
         let t = typed.to_lowercase();
         let c = text.to_lowercase();
-        if looks_secret(&typed) || self.has_prefix(cur, &t) || !self.has_frequent_prefix(to, &c) {
+        if looks_secret(&typed) || self.has_prefix(cur, &t) {
+            return None;
+        }
+        let sure = if ctx == Some(cur) {
+            // Посеред тексту мови `cur` — вкраплене слово (англійський термін в українському тексті). Перемикаємо
+            // посеред нього, лише коли певні: з 4-ї літери (на 3-й надто часто збігається з одруком) — або це
+            // початок слова, яке людина вже сама виправляла (вивчене), чи ІТ-терміна зі списку.
+            (keys.len() >= EARLY_MIN_CTX && self.has_frequent_prefix(to, &c)) || self.has_explicit_prefix(to, &c)
+        } else {
+            self.has_frequent_prefix(to, &c)
+        };
+        if !sure {
             return None;
         }
         // Уся комбінація — частий початок і в рідній мові без апострофа/дефіса? (`зявл…`) — has_prefix це врахував.
@@ -590,6 +635,22 @@ impl Dicts {
         }
         let letters = |s: &str| core(s);
         if self.known(lang, &letters(&word)) || self.known(lang.other(), &letters(&other)) {
+            return None;
+        }
+        Some(word)
+    }
+
+    /// Двобуквене слово, яке користувач переніс у розкладку `lang` вручну (`ЦП` -> `WG`, `ФШ` -> `AI`). Само по
+    /// собі — замало, щоб вчити (двобуквених збігів забагато), але якщо людина виправляє те саме вдруге, — так
+    /// (рахує `engine`). `None` — не двобуквене або хоч одне прочитання вже відоме.
+    pub fn learnable_short(&self, keys: &[Key], lang: Lang) -> Option<String> {
+        let (word, other) = learn_forms(keys, lang)?;
+        let two = |w: &str| w.chars().count() == 2 && w.chars().all(char::is_alphabetic);
+        if !two(&word) || !two(&other) {
+            return None;
+        }
+        let (w, o) = (word.to_lowercase(), other.to_lowercase());
+        if self.short_has(lang, &w) || self.short_has(lang.other(), &o) {
             return None;
         }
         Some(word)
@@ -1436,6 +1497,45 @@ mod tests {
         // рідкісне (шумове) слово іншої мови — не привід
         let noisy = Dicts::from_words(["the"], []).with_rank(Lang::Uk, "приклад", 90_000);
         assert!(noisy.early_fix(&typed("ghb", Lang::En), Lang::En, None).is_none());
+    }
+
+    // ── 0.9.8 ──
+
+    #[test]
+    fn early_fix_inside_text_of_the_same_language_needs_four_letters() {
+        let d = Dicts::from_words(["the"], ["привіт"]);
+        // посеред англійського тексту «при…» на 3-й літері — ще ні, на 4-й — так
+        assert!(d.early_fix(&typed("ghb", Lang::En), Lang::En, Some(Lang::En)).is_none());
+        assert_eq!(d.early_fix(&typed("ghbd", Lang::En), Lang::En, Some(Lang::En)).unwrap().text, "прив");
+    }
+
+    #[test]
+    fn learned_word_is_fixed_mid_word_even_inside_text() {
+        // `VRX` людина вже виправляла сама: посеред українського тексту — з 3-ї літери
+        let mut d = Dicts::from_words(["the"], ["через"]);
+        assert!(d.early_fix(&typed("МКЧ", Lang::Uk), Lang::Uk, Some(Lang::Uk)).is_none());
+        d.add_word(Lang::En, "vrx");
+        assert_eq!(d.early_fix(&typed("МКЧ", Lang::Uk), Lang::Uk, Some(Lang::Uk)).unwrap().text, "VRX");
+    }
+
+    #[test]
+    fn english_with_a_dangling_bracket_is_not_a_fix() {
+        // «всії» (одрук) — не `dcs]`: дужка там — українська ї
+        let d = Dicts::from_words(["dcs"], ["всі"]);
+        assert!(!matches!(d.verdict(&typed("всії", Lang::Uk), Lang::Uk, None), Verdict::Fix(_)));
+        // а дужки до пари — можливо (`[dcs]`)
+        assert!(matches!(d.verdict(&typed("хвсії", Lang::Uk), Lang::Uk, None), Verdict::Fix(_)));
+    }
+
+    #[test]
+    fn two_letter_words_are_learnable_only_through_repetition() {
+        let d = Dicts::from_words(["the"], ["через"]);
+        // `WG` (набране як «ЦП»): двобуквене, невідоме — кандидат (рахує engine)
+        assert_eq!(d.learnable_short(&typed("WG", Lang::En), Lang::En).as_deref(), Some("wg"));
+        assert!(d.learnable(&typed("WG", Lang::En), Lang::En).is_none());
+        // `IP` і так у короткому списку
+        assert!(d.learnable_short(&typed("IP", Lang::En), Lang::En).is_none());
+        assert!(d.learnable_short(&typed("VPN", Lang::En), Lang::En).is_none());
     }
 
     #[test]

@@ -159,8 +159,11 @@ impl Session {
             }
             // Вкраплене слово з двох літер (`ру` -> `he` посеред українського тексту) — майже завжди одрук, а не
             // англійське слово: не чіпаємо (на логах користувача таке виправлення було одне, і його скасували).
+            // Великими літерами в англійську — це абревіатура (`ШЗ` -> `IP`, `ЩІ` -> `OS`), а не одрук: її
+            // виправляємо. (Навпаки — ні: `YT` в англійському тексті — це YouTube, а не «НЕ».)
             Verdict::Fix(fix)
                 if keys.len() < 3
+                    && !(fix.to == Lang::En && keys.iter().all(|k| k.shift != k.caps))
                     && self.mode.allows(fix.to)
                     && self.dominant(2) == Some(cur)
                     && self.streak != Some(fix.to) =>
@@ -266,6 +269,26 @@ mod tests {
         // а три літери — як і раніше, вкраплення
         let o = s.on_word(&d, &k("sftp", Lang::En), Lang::Uk, 3000);
         assert!(matches!(o.verdict, Verdict::Fix(_)) && o.embedded);
+    }
+
+    #[test]
+    fn two_letter_abbreviation_in_capitals_is_fixed() {
+        // `ШЗ` посеред українського тексту — це `IP`, набране не в тій розкладці
+        let mut d = dicts();
+        d.add_word(Lang::En, "ip");
+        let mut s = Session::new();
+        let k = |w: &str, l| keys_for(w, l).unwrap();
+        s.on_word(&d, &k("папки", Lang::Uk), Lang::Uk, 0);
+        s.on_word(&d, &k("через", Lang::Uk), Lang::Uk, 1000);
+        let o = s.on_word(&d, &k("IP", Lang::En), Lang::Uk, 2000);
+        assert!(matches!(&o.verdict, Verdict::Fix(f) if f.text == "IP"), "{:?}", o.verdict.tag());
+        assert!(o.embedded);
+        // малими — як і раніше, не чіпаємо
+        let mut s = Session::new();
+        s.on_word(&d, &k("папки", Lang::Uk), Lang::Uk, 0);
+        s.on_word(&d, &k("через", Lang::Uk), Lang::Uk, 1000);
+        let o = s.on_word(&d, &k("ip", Lang::En), Lang::Uk, 2000);
+        assert_eq!(o.verdict.tag(), "short");
     }
 
     #[test]

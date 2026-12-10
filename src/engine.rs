@@ -136,6 +136,10 @@ pub(crate) struct State {
     /// Слово повернули Backspace'ом (стерли пробіл після нього): його вже раз перевірили, і що лишилося на
     /// екрані — те користувач і хотів (міг уже скасувати виправлення). Автоматично його вдруге не чіпаємо.
     restored: bool,
+    /// Повернуте слово вже змінювали (див. `LastToken::touched`): пробіл його не виправляє.
+    restored_touched: bool,
+    /// Двобуквені слова, які людина переносила вручну (`ЦП` -> `WG`): з другого разу — вчимо.
+    short_seen: Vec<(String, Lang)>,
 }
 
 /// Стільки зростань скан-коду рівно на 1 поспіль (тобто 7 клавіш підряд по порядку на клавіатурі) —
@@ -178,6 +182,9 @@ struct LastToken {
     at: Instant,
     /// Ми знаємо лише кінець цього слова (див. `State::blind`).
     partial: bool,
+    /// Слово змінювали — автомат чи людина подвійним Shift. Якщо його повернуть Backspace'ом, вдруге
+    /// автоматично не чіпаємо: що на екрані, те людина й залишила.
+    touched: bool,
 }
 
 /// Перевірка після виправлення: чи вікно з фокусом справді перейшло на потрібну розкладку.
@@ -258,6 +265,8 @@ impl State {
             hidden_told: false,
             blind: false,
             restored: false,
+            restored_touched: false,
+            short_seen: Vec::new(),
         }
     }
 
@@ -295,6 +304,7 @@ impl State {
         self.pw_logged = false;
         self.blind = false;
         self.restored = false;
+        self.restored_touched = false;
     }
 
     /// Стежимо, чи не підмінено натискання. Антивірус (ESET, «Захист клавіатури» в браузері) показує хуку
@@ -402,7 +412,26 @@ impl State {
         if is_sensitive(&self.fg_exe) || password::is_password(self.fg as HWND) {
             return; // термінали, менеджери паролів, VPN, поля паролів: звідти нічого не вчимо
         }
-        let word = if how == "revert" { self.dicts.learnable_revert(keys, lang) } else { self.dicts.learnable(keys, lang) };
+        let mut repeat = false;
+        let word = if how == "revert" {
+            self.dicts.learnable_revert(keys, lang)
+        } else {
+            self.dicts.learnable(keys, lang).or_else(|| {
+                // Двобуквене: вчимо, коли людина переносить те саме вдруге.
+                let w = self.dicts.learnable_short(keys, lang)?;
+                let k = (w.to_lowercase(), lang);
+                if self.short_seen.contains(&k) {
+                    repeat = true;
+                    Some(w)
+                } else {
+                    if self.short_seen.len() >= 64 {
+                        self.short_seen.remove(0);
+                    }
+                    self.short_seen.push(k);
+                    None
+                }
+            })
+        };
         let Some(word) = word else { return };
         self.dicts.add_word(lang, &word);
         if log_enabled() {
@@ -410,6 +439,9 @@ impl State {
             with_log(|lg| {
                 let mut f: Vec<(&str, String)> =
                     vec![("how", how.to_string()), ("lang", format!("{lang:?}")), ("exe", exe)];
+                if repeat {
+                    f.push(("repeat", "2".into()));
+                }
                 if lg.words {
                     f.push(("word", word.clone()));
                 }
@@ -771,6 +803,7 @@ unsafe fn manual(st: &mut State, src: &'static str) -> Option<Job> {
         if let Some(l) = st.last.as_mut() {
             l.shown = job.to; // повторне натискання перемкне назад
             l.auto_fixed = false;
+            l.touched = true;
         }
         // Повторне натискання на тому самому слові повертає як було: користувач передумав — нічого не вчимо.
         st.pending_learn = match st.pending_learn.take() {
@@ -941,6 +974,7 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                         st.shown = Some(l.shown);
                         st.blind = false;
                         st.restored = true;
+                        st.restored_touched = l.touched;
                     }
                     // Стерли далі, ніж знаємо: наступні літери — продовження невідомого нам слова.
                     _ => st.blind = true,
@@ -959,7 +993,8 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
             let early = std::mem::take(&mut st.early_word);
             let quick_revert = std::mem::take(&mut st.quick_revert);
             let blind = std::mem::take(&mut st.blind);
-            let restored = std::mem::take(&mut st.restored);
+            st.restored = false;
+            let restored_touched = std::mem::take(&mut st.restored_touched);
             if keys.is_empty() {
                 return None;
             }
@@ -986,12 +1021,12 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                 to = None;
                 log_event("kept_manual", vec![("exe", st.fg_exe.clone())]);
             }
-            // Знаємо лише кінець слова (стерли далі, ніж бачили): виправляти шматок не можна.
-            // Слово повернули Backspace'ом — його вже перевіряли.
-            if to.is_some() && (blind || restored) {
+            // Слово повернули Backspace'ом, а його вже змінювали (автомат чи людина) — лишаємо як є.
+            // (Після Backspace «невідомо куди» (`blind`) пробіл виправляє як завжди: на логах так майже завжди
+            // починали нове слово — стерли поле чи виділене, — а не дописували старе.)
+            if to.is_some() && restored_touched {
                 to = None;
-                let what = if blind { "tail" } else { "restored" };
-                log_event("partial_skip", vec![("exe", st.fg_exe.clone()), ("what", what.into())]);
+                log_event("partial_skip", vec![("exe", st.fg_exe.clone()), ("what", "restored".into())]);
             }
             // Поле пароля: нічого не виправляємо.
             if to.is_some() && !password::safe_to_fix(st.fg as HWND) {
@@ -1009,6 +1044,7 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                     auto_fixed: to.is_some() || (early && mid.is_none()),
                     at: Instant::now(),
                     partial: blind,
+                    touched: to.is_some() || early || mid.is_some(),
                 })
             };
             // Слово, яке переносили вручну посеред набору, дописано: запам'ятаємо, коли користувач піде далі.
@@ -1049,6 +1085,10 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                 password::ask(t.fg, false); // поки набирається слово, дізнаємось, чи це не поле пароля
             }
             let key = Key { vk: v, shift: down(VK_SHIFT), caps: st.caps_now() };
+            // Велика літера на початку — нове речення чи ім'я, а не продовження стертого слова.
+            if st.blind && st.keys.is_empty() && key.shift != key.caps {
+                st.blind = false;
+            }
             st.keys.push(key);
             st.last_fix_at = None;
             // Розкладку посеред слова вже перемкнули, а вікно ще не встигло (або не вміє): літеру друкуємо самі.
