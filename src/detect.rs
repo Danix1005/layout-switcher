@@ -12,7 +12,8 @@
 //! НАДІЙНЕ (`solid`): англ. — із першої 20-тисячки корпусу або додане явно; укр. — підтверджене морфологічним
 //! словником або додане явно. Частотні списки зі субтитрів містять сміття (англ. слова, набрані не в тій розкладці,
 //! російські слова), тому сама наявність у списку ще нічого не доводить.
-//! `en_it.txt` — ІТ-лексика (cmd, dhcp, mtu…), якої нема в корпусі субтитрів.
+//! `en_it.txt` — ІТ-лексика й бренди (cmd, dhcp, mtu, nvidia…), якої нема в корпусі субтитрів; `en_names.txt` —
+//! українські імена латиницею.
 //!
 //! Слова з цифрами й дефісом (`KIT005`, `start-config`) розбираються по сегментах між цифрами/дефісами.
 
@@ -212,6 +213,25 @@ impl Dicts {
         main.entry(w).and_modify(|r| *r = (*r).min(rank)).or_insert(rank);
     }
 
+    /// Забути слово, додане `add_word` (користувач прибрав вивчене): воно більше не явне, а якщо його не було у
+    /// вбудованих списках (ранг особистого слова) — зникає й зі словника. Короткі списки мови не чіпаємо.
+    pub fn forget_word(&mut self, lang: Lang, word: &str) {
+        let w = word.to_lowercase();
+        let (main, short, explicit, builtin_short) = match lang {
+            Lang::En => (&mut self.en, &mut self.short_en, &mut self.explicit_en, SHORT_EN),
+            Lang::Uk => (&mut self.uk, &mut self.short_uk, &mut self.explicit_uk, SHORT_UK),
+        };
+        explicit.remove(&w);
+        if !builtin_short.contains(&w.as_str()) {
+            short.remove(&w);
+        }
+        for v in [w.replace('\'', ""), w.clone()] {
+            if main.get(&v) == Some(&RANK_USER) {
+                main.remove(&v);
+            }
+        }
+    }
+
     /// Шукає `dict/en.txt` і `dict/uk.txt` поруч з exe, а потім у поточній теці.
     pub fn load() -> io::Result<Self> {
         let dir = find_dir().ok_or_else(|| {
@@ -222,12 +242,18 @@ impl Dicts {
         if let Ok(bytes) = std::fs::read(dir.join("uk_forms.fst")) {
             d.set_forms(bytes)?;
         }
-        // ІТ-лексика (необов'язково): cmd, dhcp, mtu, eoip…
-        if let Ok(extra) = read_words(&dir.join("en_it.txt")) {
-            d.it_count = extra.len();
-            for w in extra {
-                d.add_word_ranked(Lang::En, &w, RANK_IT);
+        // ІТ-лексика й бренди (cmd, dhcp, mtu, eoip, nvidia…) і українські імена латиницею. Списки вбудовані в
+        // програму — тож нові слова приходять разом з оновленням exe; файли з теки dict (якщо є) додаються до них.
+        let mut extra: std::collections::BTreeSet<String> =
+            words_of(BUILTIN_IT).into_iter().chain(words_of(BUILTIN_NAMES)).collect();
+        for name in ["en_it.txt", "en_names.txt"] {
+            if let Ok(words) = read_words(&dir.join(name)) {
+                extra.extend(words);
             }
+        }
+        d.it_count = extra.len();
+        for w in extra {
+            d.add_word_ranked(Lang::En, &w, RANK_IT);
         }
         // Особистий словник (необов'язковий): власні терміни, імена, сленг, захист двобуквених слів.
         for (name, lang) in [("en_user.txt", Lang::En), ("uk_user.txt", Lang::Uk)] {
@@ -811,16 +837,22 @@ fn core(s: &str) -> String {
     s.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase()
 }
 
+/// Вбудовані списки (див. `load`).
+const BUILTIN_IT: &str = include_str!("../dict/en_it.txt");
+const BUILTIN_NAMES: &str = include_str!("../dict/en_names.txt");
+
 fn read_words(path: &Path) -> io::Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)?;
-    // Підтримуємо і «слово», і «слово частота». Порядок рядків = порядок частотності.
-    Ok(text
-        .trim_start_matches('\u{feff}') // Блокнот може зберегти файл із позначкою BOM на початку
+    Ok(words_of(&std::fs::read_to_string(path)?))
+}
+
+/// Слова зі списку: і «слово», і «слово частота»; `#` — коментар. Порядок рядків = порядок частотності.
+fn words_of(text: &str) -> Vec<String> {
+    text.trim_start_matches('\u{feff}') // Блокнот може зберегти файл із позначкою BOM на початку
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_whitespace().next())
         .map(str::to_lowercase)
-        .collect())
+        .collect()
 }
 
 fn find_dir() -> Option<PathBuf> {
@@ -1536,6 +1568,21 @@ mod tests {
         // `IP` і так у короткому списку
         assert!(d.learnable_short(&typed("IP", Lang::En), Lang::En).is_none());
         assert!(d.learnable_short(&typed("VPN", Lang::En), Lang::En).is_none());
+    }
+
+    #[test]
+    fn forgotten_word_is_no_longer_fixed() {
+        let mut d = Dicts::from_words(["the"], ["через"]);
+        d.add_word(Lang::En, "vrx");
+        assert!(matches!(d.verdict(&typed("МКЧ", Lang::Uk), Lang::Uk, None), Verdict::Fix(_)));
+        d.forget_word(Lang::En, "VRX");
+        assert!(!matches!(d.verdict(&typed("МКЧ", Lang::Uk), Lang::Uk, None), Verdict::Fix(_)));
+        assert!(d.early_fix(&typed("МКЧ", Lang::Uk), Lang::Uk, Some(Lang::Uk)).is_none());
+        // двобуквене з повтору забувається, вбудоване коротке — лишається
+        d.add_word(Lang::En, "wg");
+        d.forget_word(Lang::En, "wg");
+        d.forget_word(Lang::En, "ip");
+        assert!(matches!(d.verdict(&typed("ШЗ", Lang::Uk), Lang::Uk, None), Verdict::Fix(_)));
     }
 
     #[test]

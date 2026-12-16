@@ -1,5 +1,5 @@
 //! Налаштування програми в реєстрі: `HKCU\Software\layout-switcher` (лише поточний користувач, без прав
-//! адміністратора). Зараз тут лише перевірка оновлень: чи вмикати її й коли була остання.
+//! адміністратора): перевірка оновлень (чи вмикати її й коли була остання) і відколи в лог пишуться слова.
 
 use std::ptr::{null, null_mut};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,7 @@ use crate::win::wide;
 const KEY: &str = "Software\\layout-switcher";
 const AUTO_CHECK: &str = "UpdateCheck";
 const LAST_CHECK: &str = "LastUpdateCheck";
+const LOG_WORDS_SINCE: &str = "LogWordsSince";
 const OK: u32 = 0; // ERROR_SUCCESS
 
 fn get_u32(name: &str) -> Option<u32> {
@@ -72,4 +73,13 @@ pub(crate) fn last_check() -> Option<u64> {
 
 pub(crate) fn set_last_check(t: u64) {
     set_u32(LAST_CHECK, t.min(u32::MAX as u64) as u32);
+}
+
+/// Відколи (секунди Unix) іде поточне «вікно» запису слів у лог (див. `logger::words_window`).
+pub(crate) fn log_words_since() -> Option<u64> {
+    get_u32(LOG_WORDS_SINCE).map(u64::from).filter(|&t| t > 0)
+}
+
+pub(crate) fn set_log_words_since(t: u64) {
+    set_u32(LOG_WORDS_SINCE, t.min(u32::MAX as u64) as u32);
 }

@@ -889,6 +889,10 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
     for (keys, lang) in learned::take_offers() {
         st.learn(&keys, lang, "selection");
     }
+    // Вивчені слова, які користувач щойно забув (меню значка).
+    for (lang, word) in learned::take_forgets() {
+        st.dicts.forget_word(lang, &word);
+    }
     if st.mode != AppMode::Normal {
         st.dshift.on_other();
         return None;
@@ -1033,6 +1037,9 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                 to = None;
                 log_event("password_skip", vec![("exe", st.fg_exe.clone()), ("at", "word".into()), ("why", password::why(st.fg as HWND).into())]);
             }
+            // Вивчене слово знадобилося (набране чи виправлене) — не забувати його.
+            let final_lang = to.unwrap_or(cur);
+            learned::touch(final_lang, &render(&keys, final_lang));
             // Запам'ятовуємо слово, щоб подвійний Shift міг виправити (або скасувати виправлення) вже після пробілу.
             st.last = if vk == RETURN {
                 None

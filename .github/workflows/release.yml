@@ -1,7 +1,8 @@
 # Випуск: піднімаєш version у Cargo.toml, додаєш розділ «## X.Y.Z» у CHANGELOG.md і пушиш у main. Якщо релізу vX.Y.Z
-# ще нема, ця збірка проганяє тести, збирає exe для Windows, пакет і SHA256SUMS, створює тег vX.Y.Z і реліз на GitHub.
-# Програма оновлюється саме з цього релізу. Пуш без зміни версії нічого не випускає. Тег vX.Y.Z, запушений вручну,
-# теж працює (X.Y.Z має збігатися з version у Cargo.toml).
+# ще нема, ця збірка проганяє тести, збирає exe для Windows, пакет і SHA256SUMS і викладає ЧЕРНЕТКУ релізу vX.Y.Z.
+# Чернетки програма не бачить: на комп'ютері з токеном tools/sign-release.ps1 підписує exe, замінює файли й публікує
+# реліз (тоді GitHub і створює тег vX.Y.Z) — і лише тоді програма оновлюється. Пуш без зміни версії нічого не
+# випускає. Тег vX.Y.Z, запушений вручну, теж працює (X.Y.Z має збігатися з version у Cargo.toml).
 name: Release
 
 on:
@@ -66,7 +67,7 @@ jobs:
           awk -v v="## ${{ steps.ver.outputs.ver }}" '$0==v {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           test -s notes.md
 
-      - name: Створення релізу (і тега, якщо його ще нема)
+      - name: Чернетка релізу (публікує tools/sign-release.ps1 після підпису)
         if: steps.ver.outputs.need == 'yes'
         run: |
           ver="${{ steps.ver.outputs.ver }}"
@@ -74,4 +75,9 @@ jobs:
             dist/release/layout-switcher.exe \
             dist/release/layout-switcher-windows.zip \
             dist/release/SHA256SUMS \
-            --target "$GITHUB_SHA" --title "layout-switcher $ver" --notes-file notes.md
+            --draft --target "$GITHUB_SHA" --title "layout-switcher $ver" --notes-file notes.md
+          echo "::notice::Чернетку v$ver створено. Підписати й опублікувати: powershell -ExecutionPolicy Bypass -File tools\\sign-release.ps1"
+          {
+            echo "### Чернетка v$ver готова"
+            echo "Програма її ще не бачить. На комп'ютері з токеном: \`powershell -ExecutionPolicy Bypass -File tools\\sign-release.ps1\`"
+          } >> "$GITHUB_STEP_SUMMARY"

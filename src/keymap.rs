@@ -3,7 +3,7 @@
 //! Ми запам'ятовуємо не символи, а *фізичні клавіші* (virtual-key + Shift + CapsLock).
 //! Тоді одне й те саме слово можна «показати» в будь-якій розкладці.
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Lang {
     En,
     Uk,

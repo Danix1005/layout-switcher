@@ -51,6 +51,7 @@ const CMD_LOG_WORDS: usize = 1012;
 const CMD_OPEN_LOG: usize = 1013;
 const CMD_OPEN_LEARNED: usize = 1014;
 const CMD_APP_OFF: usize = 1015;
+const CMD_FORGET_LAST: usize = 1016;
 const CMD_AUTOSTART: usize = 1020;
 const CMD_UPDATE_CHECK: usize = 1030;
 const CMD_UPDATE_AUTO: usize = 1031;
@@ -337,10 +338,14 @@ unsafe fn show_menu(hwnd: HWND) {
     let log_menu = CreatePopupMenu();
     item(log_menu, checked(!log_on), CMD_LOG_OFF, "Вимкнено");
     item(log_menu, checked(log_on && !words), CMD_LOG_PLAIN, "Без слів (лише рішення й статистика)");
-    item(log_menu, checked(log_on && words), CMD_LOG_WORDS, "Зі словами (для аналізу помилок)…");
+    item(log_menu, checked(log_on && words), CMD_LOG_WORDS, "Зі словами (для аналізу помилок, на 7 днів)…");
     AppendMenuW(menu, MF_POPUP, log_menu as usize, win::wide("Запис логу").as_ptr());
     item(menu, MF_STRING, CMD_OPEN_LOG, "Показати теку з логом");
     item(menu, MF_STRING, CMD_OPEN_LEARNED, "Вивчені слова…");
+    // Щойно вивчене слово (наприклад, одрук) можна одразу забути.
+    if let Some(word) = crate::learned::last() {
+        item(menu, MF_STRING, CMD_FORGET_LAST, &format!("Забути щойно вивчене «{word}»"));
+    }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     let upd_menu = CreatePopupMenu();
@@ -383,14 +388,20 @@ unsafe fn command(hwnd: HWND, id: usize) {
         CMD_LOG_PLAIN => enable_log(false),
         CMD_LOG_WORDS => {
             let ask = "У лог потраплятимуть набрані слова, зокрема можливі паролі (токени, схожі на пароль, і слова в \
-                       терміналах, PuTTY, WinBox, менеджерах паролів не пишуться).\n\nНе набирай паролі, поки йде запис, \
-                       а після аналізу видали layout-switcher.log.\n\nУвімкнути запис зі словами?";
+                       терміналах, PuTTY, WinBox, менеджерах паролів не пишуться).\n\nЗапис слів сам вимкнеться через \
+                       7 днів від увімкнення; давні записи лог видаляє сам (за ~4 тижні). Не набирай паролі, поки йде \
+                       запис.\n\nУвімкнути запис зі словами?";
             if win::message_box(ask, MB_OKCANCEL | MB_ICONWARNING) == 1 {
                 enable_log(true);
             }
         }
         CMD_OPEN_LOG => open_log_folder(),
         CMD_OPEN_LEARNED => open_learned(),
+        CMD_FORGET_LAST => {
+            if let Some(word) = crate::learned::forget_last() {
+                with_tray(|t| balloon(t, "Слово забуто", &format!("«{word}» більше не виправлятиметься як вивчене.")));
+            }
+        }
         CMD_APP_OFF => toggle_app(),
         CMD_AUTOSTART => toggle_autostart(),
         CMD_UPDATE_CHECK => updater::check_now(true),

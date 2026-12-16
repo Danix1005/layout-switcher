@@ -148,7 +148,7 @@ fn run(opts: Options) {
     let n_forms = dicts.forms_len();
     let n_it = dicts.it_len();
     // Слова, які програма вивчила з ручних виправлень (%APPDATA%\layout-switcher\learned_*.txt).
-    let (n_learned_en, n_learned_uk) = learned::load_into(&mut dicts);
+    let (n_learned_en, n_learned_uk, n_forgot) = learned::load_into(&mut dicts);
 
     let rules = beside_exe("apps-off.txt")
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -189,6 +189,7 @@ fn run(opts: Options) {
             ("dict_it", n_it.to_string()),
             ("learned_en", n_learned_en.to_string()),
             ("learned_uk", n_learned_uk.to_string()),
+            ("learned_forgot", n_forgot.to_string()),
             ("installed", installed.replace(", ", ",")),
             ("hkl_en", hkl_hex(hkl_en)),
             ("hkl_uk", hkl_hex(hkl_uk)),
@@ -205,7 +206,7 @@ fn run(opts: Options) {
             eprintln!("Не вдалося відкрити layout-switcher.log — працюю без логу.");
         }
         if log_enabled() {
-            logger::log_start(opts.log_words, "args");
+            logger::log_start(logger::words_enabled(), "args");
         }
 
         password::start(); // фоновий потік: чи не стоїть курсор у полі пароля
@@ -251,6 +252,7 @@ fn run(opts: Options) {
             DispatchMessageW(&msg);
         }
     }
+    learned::flush(); // дати вживання вивчених слів — на диск
 }
 
 /// Початкові повідомлення для вікна `--console`.
@@ -338,6 +340,13 @@ unsafe extern "system" fn watchdog(_hwnd: HWND, _msg: u32, _id: usize, _time: u3
         }
         if TICKS.fetch_add(1, Ordering::Relaxed) % STATS_EVERY == STATS_EVERY - 1 {
             engine::log_stats(REHOOKS.load(Ordering::Relaxed));
+            if logger::maintain() {
+                tray::notify(
+                    "Запис слів у лог вимкнено",
+                    "Минуло 7 днів. Лог і далі пишеться, але без слів. Увімкнути знову — у меню значка.",
+                );
+            }
+            learned::flush();
         }
     });
 }
