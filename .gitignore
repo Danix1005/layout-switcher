@@ -6,3 +6,5 @@ __pycache__/
 # звіти скриптів підпису
 tools/sign-check.txt
 tools/sign-release.log
+tools/sign-watch.log
+tools/sign-watch.log.1
