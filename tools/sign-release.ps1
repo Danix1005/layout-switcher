@@ -25,7 +25,8 @@
     Підписати й замінити файли, але лишити чернеткою (опублікувати потім: gh release edit vX.Y.Z --draft=false --latest).
 
 .PARAMETER DryRun
-    Нічого не підписувати й не викладати: лише завантажити, перевірити й підготувати файли (перевірка скрипта).
+    Пробний прогін: завантажити, підписати й перевірити ЛИШЕ локальну копію в тимчасовій теці; на GitHub нічого
+    не змінюється (перевірка токена й скрипта).
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\sign-release.ps1
@@ -41,13 +42,29 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Програми, встановлені вже після відкриття цього вікна (winget install GitHub.cli), — щоб їх теж було видно.
+$env:Path = (@([Environment]::GetEnvironmentVariable("Path", "Machine"), [Environment]::GetEnvironmentVariable("Path", "User"), $env:Path) |
+    Where-Object { $_ }) -join ";"
+# Усе, що скрипт пише, — ще й у tools\sign-release.log (щоб розібратися, якщо щось пішло не так).
+try { Start-Transcript -Path (Join-Path $PSScriptRoot "sign-release.log") -Force | Out-Null } catch { }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Assets = @("layout-switcher.exe", "layout-switcher-windows.zip", "SHA256SUMS")
 
 function Say([string]$text) { Write-Host "==> $text" -ForegroundColor Cyan }
-function Fail([string]$text) { Write-Host "ПОМИЛКА: $text" -ForegroundColor Red; exit 1 }
+function Stop-Log { try { Stop-Transcript | Out-Null } catch { } }
+function Fail([string]$text) { Write-Host "ПОМИЛКА: $text" -ForegroundColor Red; Stop-Log; exit 1 }
+
+# Зовнішня програма (signtool): її вивід — на екран і в лог; повертає код виходу.
+function Invoke-Native([string]$exe, [string[]]$argv) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $exe @argv 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    return $code
+}
 
 # Повідомлення gh про помилки (stderr) ідуть прямо на екран: перехоплювати stderr зовнішньої програми у Windows
 # PowerShell 5.1 не можна — при ErrorActionPreference=Stop це обриває скрипт.
@@ -140,18 +157,16 @@ try {
     $zip = Join-Path $work "layout-switcher-windows.zip"
 
     # ── 3. Підпис ──
-    if ($DryRun) {
-        Say "DryRun: підпис пропускаю"
-    } else {
-        $signtool = Find-SignTool
-        $thumb = Find-Certificate
-        Say "Підписую сертифікатом $thumb (токен може попросити PIN)"
-        & $signtool sign /fd sha256 /tr $TimestampUrl /td sha256 /sha1 $thumb /d "layout-switcher" $exe
-        if ($LASTEXITCODE -ne 0) { Fail "signtool не підписав exe (код $LASTEXITCODE)" }
-        & $signtool verify /pa /q $exe
-        if ($LASTEXITCODE -ne 0) { Fail "підпис не пройшов перевірку (signtool verify)" }
-        Say "Підпис на місці й перевірений"
-    }
+    $signtool = Find-SignTool
+    $thumb = Find-Certificate
+    Say "Підписую сертифікатом $thumb (токен може попросити PIN)"
+    $code = Invoke-Native $signtool @("sign", "/fd", "sha256", "/tr", $TimestampUrl, "/td", "sha256", "/sha1", $thumb, "/d", "layout-switcher", $exe)
+    if ($code -ne 0) { Fail "signtool не підписав exe (код $code)" }
+    $code = Invoke-Native $signtool @("verify", "/pa", $exe)
+    if ($code -ne 0) { Fail "підпис не пройшов перевірку (signtool verify, код $code)" }
+    $sig = Get-AuthenticodeSignature $exe
+    Say "Підпис на місці й перевірений: $($sig.Status), $($sig.SignerCertificate.Subject)"
+    if ($sig.TimeStamperCertificate) { Say "Позначка часу: $($sig.TimeStamperCertificate.Subject)" }
 
     # ── 4. Підписаний exe — і в zip ──
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Update)
@@ -173,8 +188,9 @@ try {
     Write-Host $text.TrimEnd()
 
     if ($DryRun) {
-        Say "DryRun: файли готові в $work, нічого не викладаю"
+        Say "DryRun: підписані файли в $work; на GitHub нічого не змінено"
         $work = $null # не видаляти — щоб можна було подивитись
+        Stop-Log
         exit 0
     }
 
@@ -186,6 +202,7 @@ try {
 
     if ($NoPublish) {
         Say "Готово: чернетку підписано. Опублікувати: gh release edit $tag --repo $Repo --draft=false --latest"
+        Stop-Log
         exit 0
     }
     Invoke-Gh release edit $tag --repo $Repo --draft=false --latest | Out-Null
@@ -206,4 +223,5 @@ try {
     Say "Підписав: $($sig.SignerCertificate.Subject)"
 } finally {
     if ($work -and (Test-Path $work)) { Remove-Item -Recurse -Force $work }
+    Stop-Log
 }

@@ -2,3 +2,7 @@
 /dist
 *.log
 __pycache__/
+
+# звіти скриптів підпису
+tools/sign-check.txt
+tools/sign-release.log
