@@ -68,6 +68,8 @@ pub enum Command {
     Help,
     Version,
     Control(Control),
+    /// Службова: чи прийняло б автооновлення цей exe (підпис тієї самої компанії).
+    CheckSignature(String),
 }
 
 /// Розібрати аргументи (без імені програми). `Err` — текст помилки.
@@ -93,6 +95,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                     o.injected = m;
                 } else if let Some(m) = other.strip_prefix("--switch=").and_then(Embed::parse) {
                     o.switch = m;
+                } else if let Some(path) = other.strip_prefix("--check-signature=").filter(|p| !p.is_empty()) {
+                    return Ok(Command::CheckSignature(path.to_string()));
                 } else if let Some(pid) = other.strip_prefix("--after-update=").and_then(|p| p.parse::<u32>().ok()) {
                     o.after_update = Some(pid);
                 } else {
@@ -122,6 +126,7 @@ pub fn help_text(version: &str) -> String {
          --console — показати вікно консолі з повідомленнями (для налагодження)\n\
          --quiet — не показувати підказку при запуску\n\
          --after-update=N — службовий: так програма запускає себе після оновлення\n\
+         --check-signature=ФАЙЛ — службовий: чи прийняло б автооновлення цей exe (код виходу 0 — так)\n\
          \n\
          Керування вже запущеною програмою:\n\
          --pause — призупинити автовиправлення\n\
@@ -211,6 +216,13 @@ mod tests {
     }
 
     #[test]
+    fn check_signature_takes_a_path() {
+        assert_eq!(p(&["--check-signature=C:\\a b\\x.exe"]), Ok(Command::CheckSignature("C:\\a b\\x.exe".into())));
+        assert!(p(&["--check-signature="]).is_err());
+        assert!(p(&["--check-signature"]).is_err());
+    }
+
+    #[test]
     fn command_line_quotes_the_path_only() {
         let c = quote_command("C:\\Program Files\\ls\\layout-switcher.exe", &["--switch=always".into(), "--quiet".into()]);
         assert_eq!(c, "\"C:\\Program Files\\ls\\layout-switcher.exe\" --switch=always --quiet");
@@ -221,7 +233,7 @@ mod tests {
         let h = help_text("9.9.9");
         for k in [
             "--log", "--log-words", "--switch", "--injected", "--console", "--quiet", "--pause", "--resume", "--exit",
-            "--after-update", "9.9.9",
+            "--after-update", "--check-signature", "9.9.9",
         ] {
             assert!(h.contains(k), "{k}");
         }

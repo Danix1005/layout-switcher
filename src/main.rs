@@ -25,6 +25,7 @@ mod password;
 mod logger;
 mod selection;
 mod settings;
+mod signature;
 mod tray;
 mod updater;
 mod win;
@@ -101,6 +102,7 @@ fn main() {
             win::message_box(&format!("layout-switcher {}", env!("CARGO_PKG_VERSION")), MB_ICONINFORMATION);
             return;
         }
+        Ok(Command::CheckSignature(path)) => std::process::exit(updater::check_signature_command(&path)),
         Ok(Command::Control(c)) => {
             // Команда для вже запущеної програми. Код виходу: 0 — надіслано, 1 — програма не запущена.
             std::process::exit(if unsafe { tray::control(c) } { 0 } else { 1 });

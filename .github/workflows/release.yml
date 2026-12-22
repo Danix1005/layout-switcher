@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write      # підтвердження походження (attestation): хто, з якого коміту й яким workflow зібрав файли
+  attestations: write
 
 concurrency:
   group: release
@@ -23,7 +25,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Версія й перевірки
         id: ver
@@ -60,6 +62,16 @@ jobs:
       - name: Тести, збирання, пакет
         if: steps.ver.outputs.need == 'yes'
         run: bash tools/package.sh
+
+      # tools/sign-release.ps1 перед підписом перевіряє (gh attestation verify), що файли чернетки зібрав саме цей
+      # workflow з гілки main: файл, підкладений у чернетку вручну, токеном не підпишеться.
+      - name: Підтвердження походження файлів
+        if: steps.ver.outputs.need == 'yes'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/release/layout-switcher.exe
+            dist/release/layout-switcher-windows.zip
 
       - name: Опис релізу з CHANGELOG.md
         if: steps.ver.outputs.need == 'yes'

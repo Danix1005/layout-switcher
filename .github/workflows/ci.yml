@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Інструменти
         timeout-minutes: 40
         run: |
@@ -20,6 +20,6 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
       - name: Тести бібліотеки
-        run: cargo test --lib
+        run: cargo test --locked --lib
       - name: Збирання exe для Windows
-        run: cargo build --release --target x86_64-pc-windows-gnu
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu

@@ -1,6 +1,6 @@
 [package]
 name = "layout-switcher"
-version = "0.9.9"
+version = "0.9.10"
 edition = "2021"
 description = "Автоперемикач розкладки EN <-> UK для Windows"
 license = "MIT"
@@ -39,6 +39,10 @@ features = [
     "Win32_Networking_WinHttp",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",

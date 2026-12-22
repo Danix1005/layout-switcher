@@ -59,6 +59,12 @@ if (-not $gh) {
             Bad "gh застарий (потрібен 2.29+ для --latest): winget upgrade GitHub.cli"
         }
     }
+    $att = Run "gh" @("attestation", "verify", "--help")
+    if ($att.Out -match "--source-digest") {
+        Ok "gh уміє перевіряти походження збірки (gh attestation verify)"
+    } else {
+        Bad "gh застарий для перевірки походження збірки: winget upgrade GitHub.cli"
+    }
     $auth = Run "gh" @("auth", "status")
     if ($auth.Code -eq 0) {
         $who = ($auth.Out -split "`n" | Where-Object { $_ -match "Logged in|account" } | Select-Object -First 1)
@@ -157,7 +163,8 @@ if ($readers.Count -gt 0) {
 # ── 5. Мережа ──
 Log ""
 Log "5. Мережа"
-foreach ($t in @(@("timestamp.digicert.com", 80), @("github.com", 443), @("api.github.com", 443), @("uploads.github.com", 443))) {
+foreach ($t in @(@("timestamp.digicert.com", 80), @("github.com", 443), @("api.github.com", 443), @("uploads.github.com", 443),
+        @("tuf-repo-cdn.sigstore.dev", 443), @("tuf-repo.github.com", 443))) {
     $ok = $false
     try {
         $tcp = New-Object Net.Sockets.TcpClient

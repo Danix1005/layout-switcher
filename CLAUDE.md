@@ -10,13 +10,14 @@
   (мова визначається за символом клавіші F через `ToUnicodeEx`, запасний шлях — за ідентифікатором мови).
 - `src/learned.rs` + `src/learnfile.rs` — вивчені слова (`%APPDATA%\layout-switcher\learned_*.txt`, забування через 90 днів).
 - `src/logger.rs` — діагностичний лог (`--log`, `--log-words`), ротація, вікно слів 7 днів. `src/privacy.rs` — що не писати.
-- `src/update.rs`, `src/updater.rs` — оновлення з GitHub Releases (`releases/latest`, SHA256SUMS, відкат).
+- `src/update.rs`, `src/updater.rs` — оновлення з GitHub Releases (`releases/latest`, SHA256SUMS, відкат);
+  `src/signature.rs` — підпис нової версії (WinVerifyTrust; та сама компанія, що підписала копію, яка працює).
 - `dict/` — словники; `en_it.txt` і `en_names.txt` вшиті в exe (`include_str!`). Нові терміни перевіряти
   `cargo run --release --example terms -- файл.txt` і `--example audit` (не має псувати правильно набрані укр. слова).
 - `examples/` — `replay` (прогнати записаний лог через поточний детектор), `simulate`, `simulate_early`, `audit*`.
 
 ## Збірка й тести (Windows)
-- `cargo build --release`, `cargo test --release --lib` (137 тестів). Потрібні Rust (rustup) і MSVC Build Tools.
+- `cargo build --release`, `cargo test --release --lib` (139 тестів). Потрібні Rust (rustup) і MSVC Build Tools.
 - CI (`.github/workflows/ci.yml`) і реліз збираються на Ubuntu під `x86_64-pc-windows-gnu`.
 - Урок 0.9.6: зміни у визначенні розкладок перевіряти на справжній Windows і завжди лишати запасний шлях —
   0.9.6 після оновлення не запускалась (виправлено в 0.9.7 разом з автоматичним відкатом оновлення).
@@ -31,7 +32,8 @@
    не просити й не набирати його. Токен може бути в іншому ПК (RDP зі «Смарт-картками»). Готовність ПК —
    `tools\check-sign-env.ps1` (звіт `tools\sign-check.txt`), протокол підпису — `tools\sign-release.log`.
    Фоновий `tools\sign-watch.ps1` (ставить `tools\install-sign-watch.ps1`) сам пропонує підписати нову чернетку.
-   Без підпису не публікувати, якщо Bohdan прямо не попросив.
+   Скрипт сам перевіряє походження чернетки (`gh attestation verify`) і те, що підписана програма визнає свій підпис.
+   Без підпису не публікувати: копії від 0.9.10 такий реліз не поставлять.
 4. Після публікації перевірити: `releases/latest` = нова версія, `SHA256SUMS` збігаються, exe підписаний.
 
 ## PowerShell-скрипти (`tools\*.ps1`)

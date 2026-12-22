@@ -6,8 +6,10 @@
     GitHub Actions збирає новий випуск і викладає його ЧЕРНЕТКОЮ: встановлені копії програми чернеток не бачать.
     Цей скрипт на вашому комп'ютері з токеном:
       1. знаходить чернетку (або бере -Version) і завантажує layout-switcher.exe, layout-switcher-windows.zip,
-         SHA256SUMS; перевіряє, що файли ті самі, що зібрав GitHub;
-      2. підписує exe (signtool, SHA-256, позначка часу DigiCert) — тут токен попросить PIN;
+         SHA256SUMS; перевіряє суми й походження: файли зібрав release.yml цього репозиторію на GitHub з того
+         коміту гілки main, на який вказує чернетка (gh attestation verify);
+      2. підписує exe (signtool, SHA-256, позначка часу DigiCert) — тут токен попросить PIN; підписана програма
+         перевіряє сама себе: чи прийме її автооновлення (а копію без підпису — чи відхилить);
       3. кладе підписаний exe і в zip, перераховує SHA256SUMS;
       4. замінює файли в чернетці й публікує її — тоді програма на всіх комп'ютерах побачить оновлення.
 
@@ -28,6 +30,10 @@
     Пробний прогін: завантажити, підписати й перевірити ЛИШЕ локальну копію в тимчасовій теці; на GitHub нічого
     не змінюється (перевірка токена й скрипта).
 
+.PARAMETER SkipProvenance
+    Не перевіряти походження файлів. Лише на випадок, коли служба підтверджень GitHub недоступна, а файли чернетки
+    ви перевірили інакше.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\sign-release.ps1
 #>
@@ -38,7 +44,8 @@ param(
     [string]$Thumbprint,
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$NoPublish,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$SkipProvenance
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,6 +79,13 @@ function Invoke-Gh {
     $out = & gh @args
     if ($LASTEXITCODE -ne 0) { Fail "gh $($args -join ' ') завершився з кодом $LASTEXITCODE" }
     return $out
+}
+
+# Запитати саму програму, чи поставило б її автооновлення файл $target (підпис тієї самої компанії). Повертає код
+# виходу: 0 — так, 1 — ні, 3 — сама програма без підпису.
+function Test-UpdateSignature([string]$program, [string]$target) {
+    $p = Start-Process -FilePath $program -ArgumentList "`"--check-signature=$target`"" -Wait -PassThru
+    return $p.ExitCode
 }
 
 function Get-Sha256([string]$path) {
@@ -151,10 +165,28 @@ try {
     foreach ($a in $Assets | Where-Object { $_ -ne "SHA256SUMS" }) {
         if ($sums[$a] -ne (Get-Sha256 (Join-Path $work $a))) { Fail "$a не збігається з SHA256SUMS — файл пошкоджено під час завантаження" }
     }
-    Say "Файли ті самі, що зібрав GitHub (SHA-256 збігаються)"
+    Say "Файли завантажено цілими (SHA-256 збігаються)"
 
     $exe = Join-Path $work "layout-switcher.exe"
     $zip = Join-Path $work "layout-switcher-windows.zip"
+
+    # Суми лежать у тій самій чернетці, тож підміни не покажуть. Походження підтверджує GitHub: хто й з чого зібрав.
+    if ($SkipProvenance) {
+        Write-Host "УВАГА: походження файлів не перевіряю (-SkipProvenance)" -ForegroundColor Yellow
+    } else {
+        $commit = (Invoke-Gh release view $tag --repo $Repo --json targetCommitish --jq .targetCommitish | Out-String).Trim()
+        if ($commit -notmatch '^[0-9a-f]{40}$') { Fail "чернетка вказує не на коміт ($commit) — її створив не release.yml" }
+        foreach ($f in @($exe, $zip)) {
+            $code = Invoke-Native "gh" @("attestation", "verify", $f, "--repo", $Repo, "--signer-workflow", "$Repo/.github/workflows/release.yml",
+                "--source-ref", "refs/heads/main", "--source-digest", $commit, "--deny-self-hosted-runners")
+            if ($code -ne 0) {
+                Fail "GitHub не підтвердив, що $(Split-Path -Leaf $f) зібрав release.yml з коміту $($commit.Substring(0, 7)) (код $code). Не підписую."
+            }
+        }
+        Say "Походження підтверджено: зібрав GitHub (release.yml) з коміту $($commit.Substring(0, 7)) гілки main"
+    }
+    $unsigned = Join-Path $work "unsigned.exe"
+    Copy-Item -LiteralPath $exe -Destination $unsigned
 
     # ── 3. Підпис ──
     $signtool = Find-SignTool
@@ -167,6 +199,14 @@ try {
     $sig = Get-AuthenticodeSignature $exe
     Say "Підпис на місці й перевірений: $($sig.Status), $($sig.SignerCertificate.Subject)"
     if ($sig.TimeStamperCertificate) { Say "Позначка часу: $($sig.TimeStamperCertificate.Subject)" }
+
+    # Та сама перевірка, яку програма робить перед оновленням, — на справжній Windows і до публікації: якби вона
+    # відхиляла правильний підпис, встановлені копії не змогли б оновитися далі.
+    $code = Test-UpdateSignature $exe $exe
+    if ($code -ne 0) { Fail "програма не визнала власного підпису (код $code) — оновлення з цієї версії не працювали б. Не публікую." }
+    $code = Test-UpdateSignature $exe $unsigned
+    if ($code -ne 1) { Fail "програма не відхилила файл без підпису (код $code). Не публікую." }
+    Say "Перевірка підпису в самій програмі працює: підписаний файл приймає, без підпису — відхиляє"
 
     # ── 4. Підписаний exe — і в zip ──
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Update)

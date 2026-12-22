@@ -2,7 +2,8 @@
 //! перезапуск. Мережа — у фонових потоках, вікна й меню — у головному (див. `tray.rs`).
 //!
 //! Ставиться лише те, що користувач підтвердив кліком. Файл перед запуском перевіряється: адреса, розмір,
-//! SHA-256 зі списку `SHA256SUMS` того самого релізу (логіка й тести — `layout_switcher::update`).
+//! SHA-256 зі списку `SHA256SUMS` того самого релізу (логіка й тести — `layout_switcher::update`) і цифровий
+//! підпис: нова версія має бути підписана тією самою компанією, що й копія, яка зараз працює (`signature.rs`).
 //!
 //! Заміна запущеного exe: Windows не дає перезаписати файл, що виконується, але дозволяє його перейменувати.
 //! Тож `layout-switcher.exe` -> `layout-switcher.exe.old`, новий файл стає на його місце, запускаємо його з
@@ -18,12 +19,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use layout_switcher::sha256;
-use layout_switcher::update::{self, Source, Update};
+use layout_switcher::update::{self, Publisher, Source, Update};
 
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONQUESTION, MB_YESNO};
 
 use crate::logger::log_event;
+use crate::signature::{self, Signature};
 use crate::{http, settings, tray, win};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -222,7 +224,7 @@ pub(crate) fn install() {
         return;
     }
     let text = format!(
-        "Вийшла версія {} (у вас {VERSION}).\n\n{}\n\nЗавантажити з GitHub, перевірити контрольну суму SHA-256 і перезапустити програму?",
+        "Вийшла версія {} (у вас {VERSION}).\n\n{}\n\nЗавантажити з GitHub, перевірити контрольну суму й цифровий підпис і перезапустити програму?",
         u.version,
         update::short_notes(&u.notes, 700)
     );
@@ -252,10 +254,60 @@ pub(crate) fn install() {
     });
 }
 
+/// Помилка підпису: автоматично не ставимо, але сторінку релізу пропонуємо — вирішить людина.
+fn bad_signature(msg: String) -> Fail {
+    Fail { msg, offer_page: true }
+}
+
+/// Хто підписав копію, що зараз працює. `None` — вона без підпису (зібрана власноруч): тоді порівнювати ні з чим і
+/// лишається сама контрольна сума.
+fn own_publisher(exe: &Path) -> Result<Option<Publisher>, Fail> {
+    match signature::check(exe, false) {
+        Signature::Valid(p) => Ok(Some(p)),
+        Signature::None => Ok(None),
+        Signature::Bad(code) => Err(bad_signature(format!(
+            "Windows не може перевірити цифровий підпис програми, що зараз працює (код {code:#010x}), тож і нову версію \
+             перевірити не можна."
+        ))),
+    }
+}
+
+/// Чи підписано файл тією самою компанією.
+fn verify_publisher(path: &Path, own: &Publisher) -> Result<(), Fail> {
+    match signature::check(path, true) {
+        Signature::Valid(p) if update::same_publisher(own, &p) => Ok(()),
+        Signature::Valid(p) => Err(bad_signature(format!("Нову версію підписала інша компанія: «{}».", p.organization))),
+        Signature::None => Err(bad_signature("Нова версія не має цифрового підпису, а ця копія програми підписана.".into())),
+        Signature::Bad(code) => Err(bad_signature(format!("Цифровий підпис нової версії не пройшов перевірку Windows (код {code:#010x})."))),
+    }
+}
+
+/// `--check-signature=ФАЙЛ`: чи поставило б автооновлення цей exe. Для `tools/sign-release.ps1`: щойно підписана
+/// програма перевіряє сама себе ще до публікації. Код виходу: 0 — так, 1 — ні, 3 — сама ця копія без підпису.
+/// Рядок у stdout — лише ASCII: Windows PowerShell читає його в кодуванні консолі.
+pub(crate) fn check_signature_command(path: &str) -> i32 {
+    let own = match std::env::current_exe().map_err(|e| fail(e.to_string())).and_then(|exe| own_publisher(&exe)) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!("signature: this copy is not signed");
+            return 3;
+        }
+        Err(_) => {
+            println!("signature: this copy cannot be verified");
+            return 1;
+        }
+    };
+    let accepted = verify_publisher(Path::new(path), &own).is_ok();
+    println!("signature: {}", if accepted { "accepted" } else { "rejected" });
+    i32::from(!accepted)
+}
+
 fn download_and_swap(u: &Update) -> Result<(), Fail> {
     let src = source().ok_or_else(|| fail("не вказано репозиторій оновлень"))?;
     let exe = std::env::current_exe().map_err(|e| fail(format!("не знаю, де лежить програма: {e}")))?;
     let (new_path, old_path) = (with_suffix(&exe, ".new"), with_suffix(&exe, ".old"));
+
+    let own = own_publisher(&exe)?;
 
     // 1. Контрольна сума й сам файл
     log("install", "download", &u.exe_url);
@@ -282,6 +334,16 @@ fn download_and_swap(u: &Update) -> Result<(), Fail> {
     if sha256::digest(&on_disk) != expected {
         let _ = fs::remove_file(&new_path);
         return Err(fail("файл на диску не збігається із завантаженим (помилка запису?)"));
+    }
+    match &own {
+        Some(own) => {
+            if let Err(e) = verify_publisher(&new_path, own) {
+                let _ = fs::remove_file(&new_path);
+                return Err(e);
+            }
+            log("install", "signature_ok", "");
+        }
+        None => log("install", "signature_skipped", "ця копія без підпису"),
     }
 
     // 3. Підміна: запущений exe можна перейменувати, але не перезаписати

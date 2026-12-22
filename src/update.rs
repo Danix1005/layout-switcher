@@ -258,6 +258,33 @@ pub fn verify_exe(data: &[u8], expected_size: u64, expected: &[u8; 32]) -> Resul
     Ok(())
 }
 
+// ───────────────────────────── хто підписав ─────────────────────────────
+
+/// Власник сертифіката, яким підписано exe.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Publisher {
+    pub country: String,
+    pub organization: String,
+    /// Реєстраційний номер компанії (є в сертифікатах EV) — при перевипуску сертифіката не змінюється.
+    pub reg_no: String,
+}
+
+/// Чи це та сама компанія. Відбиток сертифіката не порівнюємо: сертифікат щороку-два перевипускають. Якщо обидва
+/// мають реєстраційний номер — вирішує він (назву при перевипуску можуть записати з іншими пробілами чи лапками),
+/// інакше — назва без урахування регістру, пробілів і розділових знаків. Країна має збігатися завжди.
+pub fn same_publisher(a: &Publisher, b: &Publisher) -> bool {
+    let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    if norm(&a.country) != norm(&b.country) {
+        return false;
+    }
+    let (ra, rb) = (norm(&a.reg_no), norm(&b.reg_no));
+    if !ra.is_empty() && !rb.is_empty() {
+        return ra == rb;
+    }
+    let (na, nb) = (norm(&a.organization), norm(&b.organization));
+    !na.is_empty() && na == nb
+}
+
 // ───────────────────────────── розклад ─────────────────────────────
 
 /// Чи настав час перевіряти. `last` — коли востаннє перевіряли (секунди Unix). Якщо годинник пішов назад
@@ -544,5 +571,23 @@ mod tests {
         assert!(!s.scheme_ok("http://api.github.com/x"));
         let t = Source { allow_http: true, ..s };
         assert!(t.scheme_ok("http://127.0.0.1/x"));
+    }
+
+    #[test]
+    fn publisher_is_compared_by_company_not_by_certificate() {
+        let p = |c: &str, o: &str, r: &str| Publisher { country: c.into(), organization: o.into(), reg_no: r.into() };
+        let own = p("UA", "LLC  \"EXAMPLE R&D\"", "12345678");
+        assert!(same_publisher(&own, &own));
+        // перевипуск: назву записано інакше, номер компанії той самий
+        assert!(same_publisher(&own, &p("ua", "Example R&D LLC", "12345678")));
+        // інша компанія з такою самою назвою; та сама назва й номер, але інша країна
+        assert!(!same_publisher(&own, &p("UA", "LLC  \"EXAMPLE R&D\"", "87654321")));
+        assert!(!same_publisher(&own, &p("US", "LLC  \"EXAMPLE R&D\"", "12345678")));
+        // в одному із сертифікатів номера нема — порівнюємо назву
+        assert!(same_publisher(&own, &p("UA", "LLC \u{ab}Example R&D\u{bb}", "")));
+        assert!(!same_publisher(&own, &p("UA", "LLC Example", "")));
+        // порожнє нікому не дорівнює
+        assert!(!same_publisher(&p("UA", "", ""), &p("UA", "", "")));
+        assert!(!same_publisher(&Publisher::default(), &Publisher::default()));
     }
 }
