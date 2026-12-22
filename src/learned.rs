@@ -21,7 +21,7 @@ use layout_switcher::detect::Dicts;
 use layout_switcher::keymap::{Key, Lang};
 use layout_switcher::learnfile::{format_date, key_of, merge, parse_line, Remembered};
 
-use crate::logger::log_event;
+use crate::logger::{self, log_event};
 use crate::settings;
 
 /// Слово, яке стільки днів не траплялося, забуваємо.
@@ -213,7 +213,11 @@ pub(crate) fn forget_last() -> Option<String> {
     if let Ok(mut q) = FORGETS.lock() {
         q.push((lang, word.clone()));
     }
-    log_event("learned_forget", vec![("lang", format!("{lang:?}")), ("word", word.clone()), ("how", "menu".into())]);
+    let mut fields = vec![("lang", format!("{lang:?}")), ("how", "menu".to_string())];
+    if logger::words_enabled() {
+        fields.push(("word", word.clone()));
+    }
+    log_event("learned_forget", fields);
     Some(word)
 }
 

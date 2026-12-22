@@ -307,6 +307,14 @@ impl State {
         self.restored_touched = false;
     }
 
+    /// Позначки про слово, якого вже нема на екрані (стерли до кінця або курсор пішов деінде).
+    fn forget_word_marks(&mut self) {
+        self.manual_mid = None;
+        self.quick_revert = false;
+        self.restored = false;
+        self.restored_touched = false;
+    }
+
     /// Стежимо, чи не підмінено натискання. Антивірус (ESET, «Захист клавіатури» в браузері) показує хуку
     /// замість справжніх клавіш лічильник по клавіатурі (`counter_next`: `7890-=`, `qwerty`, `uiop[]\` замість
     /// набраного), а застосунок отримує правильні літери. Пробіли при цьому справжні, і лічильник іде крізь них
@@ -556,7 +564,7 @@ impl State {
         let text = convert(keys, shown);
         if log_enabled() {
             let exe = self.fg_exe.clone();
-            let masked = is_sensitive(&exe);
+            let masked = is_sensitive(&exe) || !password::known_not_password(self.fg as HWND);
             let ctx_s = ctx.map(|l| format!("{l:?}")).unwrap_or_else(|| "-".into());
             with_log(|lg| {
                 let mut f: Vec<(&str, String)> = vec![
@@ -716,11 +724,7 @@ unsafe extern "system" fn check_layout(_hwnd: HWND, _msg: u32, id: usize, _time:
                 return; // вікна вже нема
             }
             let hkl = unsafe { GetKeyboardLayout(tid) } as isize;
-            let got = match (hkl as usize) & 0x3FF {
-                0x22 => Some(Lang::Uk),
-                0x09 => Some(Lang::En),
-                _ => None,
-            };
+            let got = win::lang_of(hkl);
             let ok = got == Some(chk.want);
             log_event(
                 "layout",
@@ -957,7 +961,8 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
         st.last = None;
         st.last_fix_at = None;
         st.pending_learn = None;
-        st.manual_mid = None;
+        st.forget_word_marks();
+        st.blind = false; // Ctrl+A, Ctrl+V…: наступна літера — вже не продовження стертого слова
         st.prev1 = None;
         return None;
     }
@@ -1089,6 +1094,9 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                 st.carry = None;
                 st.early_word = false;
                 st.pw_logged = false;
+                // Попереднє слово стерли повністю: те, що ми про нього знали (його переносили вручну, його
+                // повернули Backspace'ом), нового слова не стосується — інакше воно лишилось би без виправлення.
+                st.forget_word_marks();
                 password::ask(t.fg, false); // поки набирається слово, дізнаємось, чи це не поле пароля
             }
             let key = Key { vk: v, shift: down(VK_SHIFT), caps: st.caps_now() };
@@ -1113,7 +1121,8 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
             st.last = None;
             st.last_fix_at = None;
             st.pending_learn = None;
-            st.manual_mid = None;
+            st.forget_word_marks();
+            st.blind = false;
             st.prev1 = None;
             None
         }

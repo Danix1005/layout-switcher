@@ -340,13 +340,16 @@ unsafe extern "system" fn watchdog(_hwnd: HWND, _msg: u32, _id: usize, _time: u3
         }
         if TICKS.fetch_add(1, Ordering::Relaxed) % STATS_EVERY == STATS_EVERY - 1 {
             engine::log_stats(REHOOKS.load(Ordering::Relaxed));
-            if logger::maintain() {
-                tray::notify(
-                    "Запис слів у лог вимкнено",
-                    "Минуло 7 днів. Лог і далі пишеться, але без слів. Увімкнути знову — у меню значка.",
-                );
-            }
-            learned::flush();
+            // Диск — у фоновому потоці: сторож працює в потоці хука, а той не має права чекати.
+            std::thread::spawn(|| {
+                if logger::maintain() {
+                    tray::notify(
+                        "Запис слів у лог вимкнено",
+                        "Минуло 7 днів. Лог і далі пишеться, але без слів. Увімкнути знову — у меню значка.",
+                    );
+                }
+                learned::flush();
+            });
         }
     });
 }

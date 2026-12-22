@@ -288,6 +288,9 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
         }
         WM_ENDSESSION => {
             with_tray(|t| remove_icon(t));
+            if wp != 0 {
+                crate::learned::flush(); // вихід із Windows: до кінця `main` справа вже не дійде
+            }
             None
         }
         m if with_tray(|t| t.taskbar_created == m && m != 0).unwrap_or(false) => {
