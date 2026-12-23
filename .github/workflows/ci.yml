@@ -61,12 +61,24 @@ jobs:
           & tools\test-sign-release.ps1 -Files test\release -Thumbprint $cert.Thumbprint
           exit $LASTEXITCODE
 
-  repeat: # TRIAL: чи не примхлива сама перевірка
+  old: # TRIAL
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4]
-    uses: ./.github/workflows/windows.yml
-    with:
-      artifact: windows-test
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $list = New-WinUserLanguageList en-US
+          $list.Add('uk')
+          $list[1].InputMethodTips.Add('0422:00000409')
+          Set-WinUserLanguageList $list -Force
+          gh release download v0.9.10 --repo Danix1005/layout-switcher --pattern layout-switcher-windows.zip
+          Expand-Archive layout-switcher-windows.zip -DestinationPath old
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-test
+          path: test
+      - shell: cmd
+        continue-on-error: true
+        run: test\app\e2e_windows.exe old\layout-switcher\layout-switcher.exe

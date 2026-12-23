@@ -320,9 +320,12 @@ mod drive {
             textfile::read(&self.log).unwrap_or_default()
         }
 
+        fn learned_file(&self, name: &str) -> PathBuf {
+            self.tmp.join("appdata").join("layout-switcher").join(name)
+        }
+
         fn learned(&self) -> String {
-            let dir = self.tmp.join("appdata").join("layout-switcher");
-            let read = |f: &str| textfile::read(&dir.join(f)).unwrap_or_default();
+            let read = |f: &str| textfile::read(&self.learned_file(f)).unwrap_or_default();
             let all = read("learned_en.txt") + &read("learned_uk.txt");
             all.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("; ")
         }
@@ -555,6 +558,35 @@ mod drive {
             keys("zyxqwvu ");
             f.expect(0, "янчйцмг ")
         }),
+        ("вивчені слова не губляться: файл в ANSI, файл зайнятий", |a| {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = a.learned_file("learned_uk.txt");
+            let learn = |tail: &str| {
+                let f = a.form("form.exe", a.en, 0)?;
+                keys("zyxq");
+                double_shift(None);
+                keys(&format!("{tail} hello "));
+                f.expect_layout(a.en)
+            };
+            // Слово, дописане в Блокноті й збережене в «ANSI» (Windows-1251): «мійтермін»
+            let ansi = b"\xEC\xB3\xE9\xF2\xE5\xF0\xEC\xB3\xED\r\n";
+            std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&file, ansi).map_err(|e| e.to_string())?;
+            learn("wvf")?; // «янчйцма»
+            let has = |w: &str| a.learned().contains(w);
+            if !wait(|| has("янчйцма")) || !has("мійтермін") {
+                return Err(format!("після ANSI у файлі: {}", a.learned()));
+            }
+            // Інша програма тримає файл — писати не можна, але й стерти нічого не можна
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).map_err(|e| e.to_string())?;
+            learn("wvd")?; // «янчйцмв»
+            ms(500);
+            drop(lock);
+            learn("wvs")?; // «янчйцмі» — і заразом записується відкладене
+            (wait(|| has("янчйцмі")) && has("янчйцмв") && has("янчйцма") && has("мійтермін"))
+                .then_some(())
+                .ok_or_else(|| format!("після зайнятого файлу: {}", a.learned()))
+        }),
         ("виділений текст: переклад, а буфер обміну той самий", |a| {
             set_clipboard("my clipboard");
             let f = a.form("form.exe", a.en, 0)?;
@@ -611,6 +643,26 @@ mod drive {
             keys("ghbdsn");
             tap(VK_TAB);
             b.expect("привіт ", "ghbdsn")
+        }),
+        ("браузер: пароль із подвійним Shift не запам'ятовуємо", |a| {
+            let Some(b) = Browser::open(a)? else {
+                println!("         (браузера нема — пропускаю)");
+                return Ok(());
+            };
+            b.click(3)?;
+            b.english(a)?;
+            keys("qxzj");
+            double_shift(None);
+            keys("wkv");
+            key(LSHIFT, false); // Shift+Tab — назад, у звичайне поле
+            tap(VK_TAB);
+            key(LSHIFT, true);
+            ms(700);
+            keys("hello ");
+            b.expect("hello ", "йчяоцлм")?;
+            ms(500);
+            let l = a.learned();
+            (!l.contains("йчяоцлм")).then_some(()).ok_or_else(|| format!("у вивчених словах: {l}"))
         }),
         ("пауза й відновлення", |a| {
             let code = |arg: &str| a.command(&[arg]).status().ok().and_then(|s| s.code());
