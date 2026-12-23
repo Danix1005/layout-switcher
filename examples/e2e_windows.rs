@@ -631,10 +631,7 @@ mod drive {
         }),
     ];
 
-    fn layout(id: &str) -> isize {
-        unsafe { LoadKeyboardLayoutW(wide(id).as_ptr(), KLF_NOTELLSHELL | KLF_SUBSTITUTE_OK) as isize }
-    }
-
+    /// Розкладки, увімкнені в системі.
     fn layouts() -> Vec<u32> {
         let mut l = [null_mut(); 32];
         let n = unsafe { GetKeyboardLayoutList(l.len() as i32, l.as_mut_ptr()) }.max(0) as usize;
@@ -651,8 +648,13 @@ mod drive {
                 return REFUSED;
             }
         }
-        let (en, uk) = (layout("00000409"), layout("00000422"));
         let installed = layouts();
+        // Молодше слово — мова, старше — клавіатура; «українська + клавіатура США» — не те, що нам треба.
+        let find = |lang: u32| installed.iter().find(|&&h| h & 0x3FF == lang && h != ODD_LAYOUT).map(|&h| h as i32 as isize);
+        let (Some(en), Some(uk)) = (find(0x09), find(0x22)) else {
+            println!("::error::потрібні англійська й українська розкладки, а в системі {installed:08x?}");
+            return 1;
+        };
         println!("розкладки: en={:08x} uk={:08x}; у системі: {installed:08x?}", en as u32, uk as u32);
         println!("переднє вікно: {}", window_text(unsafe { GetForegroundWindow() }));
 
@@ -727,6 +729,7 @@ mod updates {
     use std::path::Path;
     use std::process::Command;
     use std::ptr::null;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
@@ -777,8 +780,9 @@ mod updates {
 
     /// Оновити копію `current` до релізу `tag`, у якому лежить `release`. Повертає лог програми.
     fn update(dir: &Path, current: &str, release: &str, tag: &str, port: u16, files: &Files) -> Result<String, String> {
-        let app = std::env::temp_dir().join(format!("ls-e2e-update-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&app);
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed); // щоразу нова тека: попередню копію Windows відпускає не одразу
+        let app = std::env::temp_dir().join(format!("ls-e2e-update-{}-{n}", std::process::id()));
         std::fs::create_dir_all(app.join("dict")).map_err(|e| e.to_string())?;
         for f in std::fs::read_dir(dir.join("dict")).map_err(|e| e.to_string())?.flatten() {
             std::fs::copy(f.path(), app.join("dict").join(f.file_name())).map_err(|e| e.to_string())?;
@@ -822,6 +826,7 @@ mod updates {
         wait(10, || tray().is_null());
         let _ = child.kill(); // вікно з помилкою оновлення лишилося б відкритим
         let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(700));
         let leftovers: Vec<String> = std::fs::read_dir(&app)
             .map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".exe.")).collect())
             .unwrap_or_default();

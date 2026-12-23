@@ -8,6 +8,7 @@
       1. знаходить чернетку (або бере -Version) і завантажує layout-switcher.exe, layout-switcher-windows.zip,
          SHA256SUMS; перевіряє суми й походження: файли зібрав release.yml цього репозиторію на GitHub з того
          коміту гілки main, на який вказує чернетка (gh attestation verify);
+         У самому exe має бути записана версія чернетки;
       2. підписує exe (signtool, SHA-256, позначка часу DigiCert) — тут токен попросить PIN; підписана програма
          перевіряє сама себе: чи прийме її автооновлення (а копію без підпису — чи відхилить);
       3. кладе підписаний exe і в zip, перераховує SHA256SUMS;
@@ -34,6 +35,10 @@
     Не перевіряти походження файлів. Лише на випадок, коли служба підтверджень GitHub недоступна, а файли чернетки
     ви перевірили інакше.
 
+.PARAMETER Resume
+    Продовжити, якщо попередній запуск обірвався на викладанні (мережа, GitHub): тека з уже підписаними файлами, яку він
+    назвав. PIN більше не потрібен — лише замінити файли в чернетці й опублікувати.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\sign-release.ps1
 #>
@@ -45,7 +50,8 @@ param(
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$NoPublish,
     [switch]$DryRun,
-    [switch]$SkipProvenance
+    [switch]$SkipProvenance,
+    [string]$Resume
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,6 +92,12 @@ function Invoke-Gh {
 function Test-UpdateSignature([string]$program, [string]$target) {
     $p = Start-Process -FilePath $program -ArgumentList "`"--check-signature=$target`"" -Wait -PassThru
     return $p.ExitCode
+}
+
+# Номер версії, записаний у самому exe (0.9.11): його звіряє з номером релізу й автооновлення.
+function Get-ExeVersion([string]$path) {
+    $v = (Get-Item -LiteralPath $path).VersionInfo
+    return "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
 }
 
 function Get-Sha256([string]$path) {
@@ -152,9 +164,20 @@ $title = (Invoke-Gh release view $tag --repo $Repo --json name --jq .name | Out-
 if ($isDraft -ne "true") { Fail "$tag уже опубліковано. Підписувати треба чернетку — до публікації." }
 Say "Чернетка: $title ($tag)"
 
-$work = Join-Path ([IO.Path]::GetTempPath()) ("ls-sign-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-New-Item -ItemType Directory -Path $work | Out-Null
+if ($Resume) {
+    if ($DryRun) { Fail "-Resume і -DryRun разом не мають сенсу" }
+    if (-not (Test-Path -LiteralPath $Resume -PathType Container)) { Fail "нема теки $Resume" }
+    $work = (Resolve-Path -LiteralPath $Resume).ProviderPath
+} else {
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("ls-sign-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Path $work | Out-Null
+}
+$exe = Join-Path $work "layout-switcher.exe"
+$zip = Join-Path $work "layout-switcher-windows.zip"
+$keep = [bool]$Resume # підписані файли лишити на диску, щоб можна було продовжити
+$rebuild = "видаліть чернетку (gh release delete $tag --repo $Repo) і перезапустіть збірку: GitHub, Actions, Release, Re-run all jobs"
 try {
+  if (-not $Resume) {
     # ── 2. Завантажити й перевірити ──
     Say "Завантажую файли чернетки в $work"
     $dl = @("release", "download", $tag, "--repo", $Repo, "--dir", $work)
@@ -163,12 +186,20 @@ try {
     foreach ($a in $Assets) { if (-not (Test-Path (Join-Path $work $a))) { Fail "у чернетці нема $a" } }
     $sums = Read-Sums (Join-Path $work "SHA256SUMS")
     foreach ($a in $Assets | Where-Object { $_ -ne "SHA256SUMS" }) {
-        if ($sums[$a] -ne (Get-Sha256 (Join-Path $work $a))) { Fail "$a не збігається з SHA256SUMS — файл пошкоджено під час завантаження" }
+        if ($sums[$a] -ne (Get-Sha256 (Join-Path $work $a))) {
+            Fail "$a не збігається з SHA256SUMS: файл пошкоджено під час завантаження (тоді просто повторіть) або попередній запуск обірвався посеред викладання. Для другого — продовжте його з -Resume і текою, яку він назвав, або $rebuild."
+        }
     }
     Say "Файли завантажено цілими (SHA-256 збігаються)"
 
-    $exe = Join-Path $work "layout-switcher.exe"
-    $zip = Join-Path $work "layout-switcher-windows.zip"
+    if ("v$(Get-ExeVersion $exe)" -ne $tag) {
+        Fail "у exe записано версію $(Get-ExeVersion $exe), а чернетка — ${tag}: встановлені копії такого оновлення не поставлять. Не підписую."
+    }
+    $sig = Get-AuthenticodeSignature $exe
+    if ($sig.Status -ne "NotSigned") {
+        Write-Host "    підпис: $($sig.Status), $($sig.SignerCertificate.Subject)"
+        Fail "exe в чернетці вже підписано: попередній запуск дійшов до викладання, але не до публікації (або був з -NoPublish). Якщо це ваш підпис, опублікуйте: gh release edit $tag --repo $Repo --draft=false --latest. Якщо ні — $rebuild."
+    }
 
     # Суми лежать у тій самій чернетці, тож підміни не покажуть. Походження підтверджує GitHub: хто й з чого зібрав.
     if ($SkipProvenance) {
@@ -226,6 +257,18 @@ try {
     foreach ($a in $Assets | Where-Object { $_ -ne "SHA256SUMS" }) { $text += "$(Get-Sha256 (Join-Path $work $a))  $a`n" }
     [IO.File]::WriteAllText((Join-Path $work "SHA256SUMS"), $text, (New-Object Text.UTF8Encoding $false))
     Write-Host $text.TrimEnd()
+  }
+
+    # Підписані файли готові (щойно або попереднім запуском): перед викладанням — ще раз, що в теці саме вони.
+    foreach ($a in $Assets) { if (-not (Test-Path (Join-Path $work $a))) { Fail "у теці $work нема $a" } }
+    $sums = Read-Sums (Join-Path $work "SHA256SUMS")
+    foreach ($a in $Assets | Where-Object { $_ -ne "SHA256SUMS" }) {
+        if ($sums[$a] -ne (Get-Sha256 (Join-Path $work $a))) { Fail "$a у теці $work не збігається з SHA256SUMS" }
+    }
+    $sig = Get-AuthenticodeSignature $exe
+    if ($sig.Status -ne "Valid" -or "v$(Get-ExeVersion $exe)" -ne $tag) {
+        Fail "у теці $work не підписаний exe версії ${tag}: підпис $($sig.Status), версія $(Get-ExeVersion $exe)"
+    }
 
     if ($DryRun) {
         Say "DryRun: підписані файли в $work; на GitHub нічого не змінено"
@@ -236,16 +279,19 @@ try {
 
     # ── 6. Замінити файли в чернетці й опублікувати ──
     Say "Замінюю файли в чернетці"
+    $keep = $true
     $up = @("release", "upload", $tag, "--repo", $Repo, "--clobber")
     foreach ($a in $Assets) { $up += (Join-Path $work $a) }
     Invoke-Gh @up | Out-Null
 
     if ($NoPublish) {
+        $keep = $false
         Say "Готово: чернетку підписано. Опублікувати: gh release edit $tag --repo $Repo --draft=false --latest"
         Stop-Log
         exit 0
     }
     Invoke-Gh release edit $tag --repo $Repo --draft=false --latest | Out-Null
+    $keep = $false
 
     # ── 7. Перевірити опубліковане ──
     $check = Join-Path $work "check"
@@ -262,6 +308,12 @@ try {
     Say "Опубліковано й перевірено: https://github.com/$Repo/releases/tag/$tag"
     Say "Підписав: $($sig.SignerCertificate.Subject)"
 } finally {
-    if ($work -and (Test-Path $work)) { Remove-Item -Recurse -Force $work }
+    if ($keep) {
+        try { Start-Transcript -Path (Join-Path $PSScriptRoot "sign-release.log") -Append | Out-Null } catch { }
+        Write-Host "Викладання не закінчено. Підписані файли лишилися в $work" -ForegroundColor Yellow
+        Write-Host "Продовжити (PIN не потрібен): powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Resume `"$work`"" -ForegroundColor Yellow
+    } elseif ($work -and (Test-Path $work)) {
+        Remove-Item -Recurse -Force $work
+    }
     Stop-Log
 }
