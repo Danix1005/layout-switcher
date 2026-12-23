@@ -2,12 +2,14 @@
 //! вікні й звіряє, що вийшло на екрані. Під Wine цього не зробиш: там нема другої розкладки.
 //!
 //! ```text
-//! e2e_windows.exe тека\layout-switcher.exe
+//! e2e_windows.exe тека\layout-switcher.exe [тека-з-файлами-для-оновлення]
 //! ```
 //!
-//! Проганяється на GitHub при кожному пуші й перед кожним випуском (`.github/workflows/e2e.yml`). На своєму комп'ютері —
-//! теж можна: спершу вийти з програми, а ~2 хв перевірки не чіпати клавіатуру й мишку. Код виходу — скільки сценаріїв
-//! не пройшло. Вивчені слова й список застосунків беруться з тимчасової теки, справжні не зачіпаються.
+//! Проганяється на GitHub при кожному пуші й перед кожним випуском (`.github/workflows/windows.yml`). На своєму
+//! комп'ютері — теж можна: спершу вийти з програми, а ~2 хв перевірки не чіпати клавіатуру й мишку. Код виходу — скільки
+//! сценаріїв не пройшло. Вивчені слова й список застосунків беруться з тимчасової теки, справжні не зачіпаються.
+//!
+//! Друга тека — для перевірки оновлень (див. `updates`): збірка з `--features update-test` і її підписані копії.
 
 #[cfg(not(windows))]
 fn main() {
@@ -19,7 +21,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--form") => form::run(&args[1], &args[2]),
-        Some(exe) => std::process::exit(drive::run(std::path::Path::new(exe))),
+        Some(exe) => {
+            let mut failed = drive::run(std::path::Path::new(exe));
+            if let (Some(dir), true) = (args.get(1), failed != drive::REFUSED) {
+                failed += updates::run(std::path::Path::new(dir));
+            }
+            println!("{}", if failed == 0 { "УСЕ ПРОЙШЛО".to_string() } else { format!("НЕ ПРОЙШЛО: {failed}") });
+            std::process::exit(failed);
+        }
         None => {
             eprintln!("e2e_windows.exe <шлях до layout-switcher.exe>");
             std::process::exit(2);
@@ -119,6 +128,10 @@ mod drive {
     type Check = Result<(), String>;
     const SPACE: u16 = VK_SPACE;
     const LSHIFT: u16 = VK_LSHIFT;
+    /// «Українська мова + клавіатура США»: індикатор показує УКР, а друкується англійською (її додає RDP).
+    const ODD_LAYOUT: u32 = 0x0409_0422;
+    /// Код «перевірку не починали» (програму вже запущено).
+    pub const REFUSED: i32 = 200;
 
     fn ms(n: u64) {
         sleep(Duration::from_millis(n));
@@ -183,6 +196,18 @@ mod drive {
         ms(500);
     }
 
+    fn mouse_click() -> Check {
+        ms(30);
+        for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+            let mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+            if !send(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }) {
+                return Err(format!("SendInput не працює (помилка {})", unsafe { GetLastError() }));
+            }
+            ms(30);
+        }
+        Ok(())
+    }
+
     fn window_text(h: HWND) -> String {
         let mut b = [0u16; 200];
         let n = unsafe { GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32) }.max(0) as usize;
@@ -211,10 +236,10 @@ mod drive {
             textfile::read(&self.state).unwrap_or_default().split('\u{1f}').nth(i + 1).unwrap_or("").to_string()
         }
 
-        /// Мова розкладки, увімкненої у вікні: молодше слово її номера.
-        fn lang(&self) -> u32 {
+        /// Розкладка, увімкнена у вікні (HKL).
+        fn layout(&self) -> u32 {
             let s = textfile::read(&self.state).unwrap_or_default();
-            u32::from_str_radix(s.split('\u{1f}').next().unwrap_or(""), 16).unwrap_or(0) & 0x3FF
+            u32::from_str_radix(s.split('\u{1f}').next().unwrap_or(""), 16).unwrap_or(0)
         }
 
         /// Клацнути в поле — як людина: вікно стає переднім, а програма починає слово з чистого аркуша.
@@ -225,14 +250,7 @@ mod drive {
                     let mut r: RECT = std::mem::zeroed();
                     GetWindowRect(e, &mut r);
                     SetCursorPos(r.right - 12, (r.top + r.bottom) / 2);
-                    ms(30);
-                    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
-                        let mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
-                        if !send(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }) {
-                            return Err(format!("SendInput не працює (помилка {})", GetLastError()));
-                        }
-                        ms(30);
-                    }
+                    mouse_click()?;
                     ms(200);
                     if GetForegroundWindow() == self.hwnd {
                         ms(500); // програма встигає дізнатися, чи це поле пароля
@@ -252,11 +270,12 @@ mod drive {
             unsafe {
                 PostMessageW(GetDlgItem(self.hwnd, form::FIRST_ID), WM_INPUTLANGCHANGEREQUEST, 0, hkl);
             }
-            self.expect_lang(hkl as u32 & 0x3FF)
+            self.expect_layout(hkl)
         }
 
-        fn expect_lang(&self, want: u32) -> Check {
-            wait(|| self.lang() == want).then_some(()).ok_or_else(|| format!("розкладка вікна {:#x}, а мала б бути {want:#x}", self.lang()))
+        fn expect_layout(&self, hkl: isize) -> Check {
+            let want = hkl as u32;
+            wait(|| self.layout() == want).then_some(()).ok_or_else(|| format!("розкладка вікна {:08x}, а мала б бути {want:08x}", self.layout()))
         }
 
         /// Дочекатися такого тексту в полі й переконатися, що він таким і лишився.
@@ -268,7 +287,7 @@ mod drive {
         }
     }
 
-    fn wait(done: impl Fn() -> bool) -> bool {
+    fn wait(mut done: impl FnMut() -> bool) -> bool {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(4) {
             if done() {
@@ -286,6 +305,7 @@ mod drive {
         tmp: PathBuf,
         en: isize,
         uk: isize,
+        installed: Vec<u32>,
         forms: std::cell::Cell<u32>,
     }
 
@@ -340,6 +360,104 @@ mod drive {
         out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
     }
 
+    /// Сторінка з двома полями на все вікно: угорі звичайне, внизу — пароль. Вміст полів — у заголовку вікна.
+    const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>LsE2e||</title>
+<style>*{margin:0;border:0;box-sizing:border-box}input{display:block;width:100vw;height:50vh;font:24px sans-serif;border:2px solid #888}</style>
+<input id="a" autocomplete="off"><input id="b" type="password" autocomplete="new-password">
+<script>const show=()=>document.title='LsE2e|'+a.value+'|'+b.value;a.oninput=b.oninput=show;setInterval(show,100)</script>"#;
+
+    /// Справжній Chrome або Edge: поле пароля там видно лише через UI Automation, а текст живе не у вікнах Windows.
+    struct Browser {
+        child: Child,
+        hwnd: HWND,
+    }
+
+    impl Drop for Browser {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+            ms(700);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    unsafe extern "system" fn find_page(h: HWND, out: isize) -> i32 {
+        if window_text(h).starts_with("«LsE2e|") {
+            *(out as *mut HWND) = h;
+            return 0;
+        }
+        1
+    }
+
+    impl Browser {
+        fn open(a: &App) -> Result<Option<Browser>, String> {
+            let dirs = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(PathBuf::from);
+            let exes = [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"];
+            let Some(exe) = dirs.flat_map(|d| exes.map(|e| d.join(e))).find(|p| p.exists()) else { return Ok(None) };
+            let page = a.tmp.join("page.html");
+            textfile::write(&page, PAGE).map_err(|e| e.to_string())?;
+            let n = a.forms.get() + 1;
+            a.forms.set(n);
+            let child = Command::new(&exe)
+                .arg(format!("--app=file:///{}", page.display().to_string().replace('\\', "/")))
+                .arg(format!("--user-data-dir={}", a.tmp.join(format!("browser{n}")).display()))
+                .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
+                .args(["--window-position=40,40", "--window-size=700,500"])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let mut hwnd: HWND = null_mut();
+            let mut found = false;
+            for _ in 0..5 {
+                found = found || wait(|| unsafe {
+                    EnumWindows(Some(find_page), &mut hwnd as *mut HWND as isize);
+                    !hwnd.is_null()
+                });
+            }
+            let b = Browser { child, hwnd };
+            if !found {
+                return Err("вікно браузера не відкрилося".into());
+            }
+            unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+            ms(1500);
+            println!("         {}: {}", exe.file_name().unwrap().to_string_lossy(), window_text(hwnd));
+            Ok(Some(b))
+        }
+
+        /// Клацнути на стільки чвертей висоти вікна нижче верху: 1 — перше поле, 3 — пароль.
+        fn click(&self, quarter: i32) -> Check {
+            for _ in 0..4 {
+                unsafe {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetWindowRect(self.hwnd, &mut r);
+                    SetCursorPos((r.left + r.right) / 2, r.top + (r.bottom - r.top) * quarter / 4);
+                    mouse_click()?;
+                    ms(900); // перший запит до браузера про доступність буває повільним
+                    if GetForegroundWindow() == self.hwnd {
+                        return Ok(());
+                    }
+                    SetForegroundWindow(self.hwnd);
+                }
+            }
+            Err(format!("браузер не став переднім; попереду {}", window_text(unsafe { GetForegroundWindow() })))
+        }
+
+        fn english(&self, a: &App) -> Check {
+            unsafe {
+                PostMessageW(self.hwnd, WM_INPUTLANGCHANGEREQUEST, 0, a.en);
+                let tid = GetWindowThreadProcessId(self.hwnd, null_mut());
+                wait(|| GetKeyboardLayout(tid) as isize == a.en).then_some(()).ok_or_else(|| "браузер не перемкнув розкладку".to_string())
+            }
+        }
+
+        fn expect(&self, text: &str, password: &str) -> Check {
+            let want = format!("«LsE2e|{text}|{password}");
+            let ok = || window_text(self.hwnd).starts_with(&want);
+            wait(ok);
+            ms(400);
+            ok().then_some(()).ok_or_else(|| format!("у браузері {}, а мало б бути «{text}» і «{password}»", window_text(self.hwnd)))
+        }
+    }
+
     type Scenario = (&'static str, fn(&App) -> Check);
 
     const SCENARIOS: &[Scenario] = &[
@@ -352,7 +470,7 @@ mod drive {
             let f = a.form("form.exe", a.en, 0)?;
             keys("ghbdsn ");
             f.expect(0, "привіт ")?;
-            f.expect_lang(0x22)?;
+            f.expect_layout(a.uk)?;
             keys("cdsn ");
             f.expect(0, "привіт світ ")
         }),
@@ -360,7 +478,7 @@ mod drive {
             let f = a.form("form.exe", a.uk, 0)?;
             keys("hello ");
             f.expect(0, "hello ")?;
-            f.expect_lang(0x09)?;
+            f.expect_layout(a.en)?;
             keys("world ");
             f.expect(0, "hello world ")
         }),
@@ -465,6 +583,35 @@ mod drive {
             tap(VK_RETURN);
             f.expect(0, "привіт світ")
         }),
+        ("«українська + клавіатура США»: набирати можна, перемикати на неї — ні", |a| {
+            if !a.installed.contains(&ODD_LAYOUT) {
+                println!("         (такої розкладки в системі нема — пропускаю)");
+                return Ok(());
+            }
+            let f = a.form("form.exe", ODD_LAYOUT as i32 as isize, 0)?;
+            keys("hello ");
+            f.expect(0, "hello ")?;
+            f.set_layout(a.uk)?;
+            f.click(0)?;
+            keys("world ");
+            f.expect(0, "hello world ")?;
+            f.expect_layout(a.en)
+        }),
+        ("браузер: текст виправляємо, пароль — ні", |a| {
+            let Some(b) = Browser::open(a)? else {
+                println!("         (браузера нема — пропускаю)");
+                return Ok(());
+            };
+            b.click(1)?;
+            b.english(a)?;
+            keys("ghbdsn ");
+            b.expect("привіт ", "")?;
+            b.click(3)?;
+            b.english(a)?;
+            keys("ghbdsn");
+            tap(VK_TAB);
+            b.expect("привіт ", "ghbdsn")
+        }),
         ("пауза й відновлення", |a| {
             let code = |arg: &str| a.command(&[arg]).status().ok().and_then(|s| s.code());
             if code("--pause") != Some(0) {
@@ -488,10 +635,10 @@ mod drive {
         unsafe { LoadKeyboardLayoutW(wide(id).as_ptr(), KLF_NOTELLSHELL | KLF_SUBSTITUTE_OK) as isize }
     }
 
-    fn layouts() -> String {
+    fn layouts() -> Vec<u32> {
         let mut l = [null_mut(); 32];
         let n = unsafe { GetKeyboardLayoutList(l.len() as i32, l.as_mut_ptr()) }.max(0) as usize;
-        l[..n].iter().map(|h| format!("{:08x}", *h as usize as u32)).collect::<Vec<_>>().join(", ")
+        l[..n].iter().map(|h| *h as usize as u32).collect()
     }
 
     pub fn run(exe: &Path) -> i32 {
@@ -501,18 +648,19 @@ mod drive {
         unsafe {
             if !FindWindowW(wide("LayoutSwitcherTray").as_ptr(), null()).is_null() {
                 eprintln!("layout-switcher уже запущено: вийдіть із нього (меню значка → Вийти) і повторіть");
-                return 2;
+                return REFUSED;
             }
         }
         let (en, uk) = (layout("00000409"), layout("00000422"));
-        println!("розкладки: en={en:08x} uk={uk:08x}; у системі: {}", layouts());
+        let installed = layouts();
+        println!("розкладки: en={:08x} uk={:08x}; у системі: {installed:08x?}", en as u32, uk as u32);
         println!("переднє вікно: {}", window_text(unsafe { GetForegroundWindow() }));
 
         let tmp = std::env::temp_dir().join(format!("ls-e2e-{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("appdata")).expect("тимчасова тека");
         let log = exe.with_file_name("layout-switcher.log");
         let _ = std::fs::remove_file(&log);
-        let app = App { exe, log, tmp, en, uk, forms: Default::default() };
+        let app = App { exe, log, tmp, en, uk, installed, forms: Default::default() };
 
         let mut child = app.command(&["--log-words", "--injected=accept", "--quiet"]).spawn().expect("запуск програми");
         let ready = wait(|| app.log_text().contains("\tstart\t")) || wait(|| app.log_text().contains("\tstart\t"));
@@ -561,7 +709,164 @@ mod drive {
             failed += i32::from(!ok);
         }
         let _ = std::fs::remove_dir_all(&app.tmp);
-        println!("{}", if failed == 0 { "усе пройшло".to_string() } else { format!("не пройшло: {failed}") });
+        failed
+    }
+}
+
+/// Повний цикл оновлення з локального сервера: завантажити, перевірити, підмінити exe, перезапуститися. Зламане оновлення
+/// наступним оновленням уже не виправиш, тож це перевіряємо перед кожним випуском.
+///
+/// У теці: `layout-switcher.exe` (збірка з `--features update-test`) і `dict`; необов'язково — той самий exe,
+/// підписаний трьома тестовими сертифікатами: `a.exe` і `a2.exe` (одна компанія, різні сертифікати), `b.exe` (інша).
+#[cfg(windows)]
+mod updates {
+    use super::wide;
+    use layout_switcher::{sha256, textfile};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::process::Command;
+    use std::ptr::null;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_COMMAND};
+
+    /// Пункти меню значка (див. `src/tray.rs`).
+    const CHECK: usize = 1030;
+    const INSTALL: usize = 1032;
+
+    type Files = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
+
+    fn serve(files: Files) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("локальний сервер");
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let path = String::from_utf8_lossy(&req).split(' ').nth(1).unwrap_or("").to_string();
+                let body = files.lock().unwrap().iter().find(|(n, _)| path == format!("/{n}")).map(|(_, b)| b.clone());
+                let (status, body) = body.map_or(("404 Not Found", Vec::new()), |b| ("200 OK", b));
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        port
+    }
+
+    fn wait(secs: u64, done: impl Fn() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(secs) {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        done()
+    }
+
+    fn tray() -> *mut core::ffi::c_void {
+        unsafe { FindWindowW(wide("LayoutSwitcherTray").as_ptr(), null()) }
+    }
+
+    /// Оновити копію `current` до релізу `tag`, у якому лежить `release`. Повертає лог програми.
+    fn update(dir: &Path, current: &str, release: &str, tag: &str, port: u16, files: &Files) -> Result<String, String> {
+        let app = std::env::temp_dir().join(format!("ls-e2e-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(app.join("dict")).map_err(|e| e.to_string())?;
+        for f in std::fs::read_dir(dir.join("dict")).map_err(|e| e.to_string())?.flatten() {
+            std::fs::copy(f.path(), app.join("dict").join(f.file_name())).map_err(|e| e.to_string())?;
+        }
+        let exe = app.join("layout-switcher.exe");
+        std::fs::copy(dir.join(current), &exe).map_err(|e| format!("{current}: {e}"))?;
+        let new = std::fs::read(dir.join(release)).map_err(|e| format!("{release}: {e}"))?;
+        let sums = format!("{}  layout-switcher.exe\n", sha256::to_hex(&sha256::digest(&new)));
+        let url = format!("http://127.0.0.1:{port}");
+        let json = format!(
+            r#"{{"tag_name":"{tag}","html_url":"{url}/page","body":"e2e","assets":[{{"name":"layout-switcher.exe","size":{},"browser_download_url":"{url}/layout-switcher.exe"}},{{"name":"SHA256SUMS","size":{},"browser_download_url":"{url}/SHA256SUMS"}}]}}"#,
+            new.len(),
+            sums.len()
+        );
+        *files.lock().unwrap() = vec![("latest", json.into_bytes()), ("layout-switcher.exe", new), ("SHA256SUMS", sums.into_bytes())];
+
+        let log = app.join("layout-switcher.log");
+        let read = || textfile::read(&log).unwrap_or_default();
+        let mut child = Command::new(&exe)
+            .args(["--log", "--quiet"])
+            .current_dir(&app)
+            .env("APPDATA", app.join("appdata"))
+            .env("LS_UPDATE_API", format!("{url}/latest"))
+            .env("LS_UPDATE_VERSION", "0.0.1")
+            .env("LS_UPDATE_AUTOYES", "1")
+            .env("LS_UPDATE_DELAY", "3600")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let done = || {
+            let l = read();
+            l.contains("stage=install\tresult=error") || l.matches("\tstart\t").count() > 1 || l.contains("stage=rollback")
+        };
+        let steps = wait(20, || read().contains("\tstart\t") && !tray().is_null())
+            && unsafe { PostMessageW(tray(), WM_COMMAND, CHECK, 0) } != 0
+            && wait(20, || read().contains("stage=check\tresult=available"))
+            && unsafe { PostMessageW(tray(), WM_COMMAND, INSTALL, 0) } != 0
+            && wait(60, done);
+        std::thread::sleep(Duration::from_millis(1500));
+        let text = read();
+        let _ = Command::new(&exe).arg("--exit").status();
+        wait(10, || tray().is_null());
+        let _ = child.kill(); // вікно з помилкою оновлення лишилося б відкритим
+        let _ = child.wait();
+        let leftovers: Vec<String> = std::fs::read_dir(&app)
+            .map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".exe.")).collect())
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&app);
+        if !steps {
+            return Err(format!("оновлення не дійшло до кінця:\n{text}"));
+        }
+        Ok(format!("{text}\nleftovers={leftovers:?}\n"))
+    }
+
+    pub fn run(dir: &Path) -> i32 {
+        let files: Files = Default::default();
+        let port = serve(files.clone());
+        let v = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let (plain, a, a2, b) = ("layout-switcher.exe", "a.exe", "a2.exe", "b.exe");
+        // (що перевіряємо, хто працює, що лежить у релізі, тег релізу, що має бути в лозі; None — оновлення пройшло)
+        let cases: [(&str, &str, &str, &str, Option<&str>); 6] = [
+            ("оновлення без підпису", plain, plain, &v, None),
+            ("під новим номером — інша версія", plain, plain, "v9.9.9", Some("всередині файлу")),
+            ("оновлення з підписом тієї самої компанії (новий сертифікат)", a, a2, &v, None),
+            ("підписана інша версія під новим номером", a, a2, "v9.9.9", Some("всередині файлу")),
+            ("підписала інша компанія", a, b, &v, Some("інша компанія")),
+            ("нова версія без підпису, а ця підписана", a, plain, &v, Some("не має цифрового підпису")),
+        ];
+        let mut failed = 0;
+        for (name, current, release, tag, refusal) in cases {
+            if !dir.join(current).exists() || !dir.join(release).exists() {
+                println!("--       {name}: нема {current} або {release} — пропускаю");
+                continue;
+            }
+            let result = update(dir, current, release, tag, port, &files).and_then(|log| {
+                let ok = match refusal {
+                    None => log.contains("result=restart") && log.matches("\tstart\t").count() == 2 && log.contains("leftovers=[]"),
+                    Some(why) => log.contains(why) && !log.contains("result=restart") && log.contains("leftovers=[]"),
+                };
+                ok.then_some(()).ok_or(log)
+            });
+            match result {
+                Ok(()) => println!("OK       {name}"),
+                Err(e) => {
+                    failed += 1;
+                    println!("::error::{name}\n{}", e.replace('\t', " "));
+                }
+            }
+        }
         failed
     }
 }

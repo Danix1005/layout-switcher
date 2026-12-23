@@ -26,18 +26,43 @@ jobs:
         run: cargo test --locked --lib
       - name: Збирання exe для Windows
         run: |
+          OUT=target/x86_64-pc-windows-gnu/release
           cargo build --locked --release --target x86_64-pc-windows-gnu --bin layout-switcher --example e2e_windows
-          mkdir -p app
-          cp target/x86_64-pc-windows-gnu/release/layout-switcher.exe target/x86_64-pc-windows-gnu/release/examples/e2e_windows.exe app/
-          cp -r dict app/
+          mkdir -p test/app test/update
+          cp $OUT/layout-switcher.exe $OUT/examples/e2e_windows.exe test/app/
+          cargo build --locked --release --target x86_64-pc-windows-gnu --bin layout-switcher --features update-test
+          cp $OUT/layout-switcher.exe test/update/
+          cp -r dict test/app/; cp -r dict test/update/
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-app
-          path: app
+          name: windows-test
+          path: test
           retention-days: 3
 
   windows:
     needs: test
     uses: ./.github/workflows/windows.yml
     with:
-      artifact: windows-app
+      artifact: windows-test
+
+  old: # TRIAL
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $list = New-WinUserLanguageList en-US
+          $list.Add('uk')
+          $list[1].InputMethodTips.Add('0422:00000409')
+          Set-WinUserLanguageList $list -Force
+          gh release download v0.9.10 --repo Danix1005/layout-switcher --pattern layout-switcher-windows.zip
+          Expand-Archive layout-switcher-windows.zip -DestinationPath old
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-test
+          path: test
+      - shell: cmd
+        continue-on-error: true
+        run: test\app\e2e_windows.exe old\layout-switcher\layout-switcher.exe

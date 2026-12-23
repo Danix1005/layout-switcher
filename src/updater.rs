@@ -77,6 +77,15 @@ pub(crate) fn source() -> Option<Source> {
     Some(Source::github(&owner, &repo))
 }
 
+/// Версія, з якою порівнюємо реліз.
+fn own_version() -> String {
+    #[cfg(feature = "update-test")]
+    if let Ok(v) = std::env::var("LS_UPDATE_VERSION") {
+        return v; // перевірка вдає, що працює старіша версія: тоді для неї досить однієї збірки
+    }
+    VERSION.to_string()
+}
+
 fn log(stage: &str, result: &str, extra: &str) {
     // У журнал йдуть лише адреси, версії й помилки мережі — набраного тексту тут нема, тож маскувати нічого.
     log_event("update", vec![("stage", stage.to_string()), ("result", result.to_string()), ("info", extra.to_string())]);
@@ -92,7 +101,7 @@ fn fetch(src: &Source) -> Result<Option<Update>, String> {
     };
     let text = String::from_utf8(body).map_err(|_| "відповідь GitHub не в UTF-8".to_string())?;
     let rel = update::parse_release(&text)?;
-    update::evaluate(VERSION, &rel, src)
+    update::evaluate(&own_version(), &rel, src)
 }
 
 fn run_check(manual: bool) {

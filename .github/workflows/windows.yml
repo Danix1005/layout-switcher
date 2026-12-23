@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       artifact:
-        description: Артефакт із layout-switcher.exe, текою dict і e2e_windows.exe
+        description: "Артефакт: app (exe, dict, e2e_windows.exe) і update (exe з --features update-test, dict)"
         type: string
         required: true
 
@@ -36,14 +36,37 @@ jobs:
       - name: Українська розкладка
         shell: powershell
         run: |
+          # 0422:00000409 = Ukrainian language with the US keyboard: Remote Desktop adds it, and it must not confuse us
           $list = New-WinUserLanguageList en-US
           $list.Add('uk')
+          $list[1].InputMethodTips.Add('0422:00000409')
           Set-WinUserLanguageList $list -Force
           Get-WinUserLanguageList | ForEach-Object { "$($_.LanguageTag): $($_.InputMethodTips -join ' ')" }
       - uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.artifact }}
-          path: app
-      - name: Набір, розкладки, подвійний Shift, паролі, термінал
+          path: test
+      - name: Тестові підписи для перевірки оновлень
+        shell: powershell
+        run: |
+          # Self-signed, trusted on this throwaway machine only: a, a2 = one company, two certificates; b = another company
+          function New-Signer([string]$subject) {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\CurrentUser\My
+            $root = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+            $root.Open('ReadWrite'); $root.Add($cert); $root.Close()
+            $cert
+          }
+          $signers = [ordered]@{
+            a  = New-Signer 'CN=LS Test, O=LS Test Company, OID.2.5.4.5=11111111, C=UA'
+            a2 = New-Signer 'CN=LS Test Renewed, O="LS Test Company, LLC", OID.2.5.4.5=11111111, C=UA'
+            b  = New-Signer 'CN=LS Test, O=LS Test Company, OID.2.5.4.5=22222222, C=UA'
+          }
+          foreach ($name in $signers.Keys) {
+            Copy-Item test\update\layout-switcher.exe "test\update\$name.exe"
+            $s = Set-AuthenticodeSignature "test\update\$name.exe" -Certificate $signers[$name] -HashAlgorithm SHA256
+            "${name}: $($s.Status) $($signers[$name].Subject)"
+            if ($s.Status -ne 'Valid') { exit 1 }
+          }
+      - name: Набір, розкладки, подвійний Shift, паролі, термінал, браузер, оновлення
         shell: cmd
-        run: app\e2e_windows.exe app\layout-switcher.exe
+        run: test\app\e2e_windows.exe test\app\layout-switcher.exe test\update
