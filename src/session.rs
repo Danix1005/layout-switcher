@@ -87,6 +87,8 @@ pub struct Session {
     /// Мова щойно виправленого вкрапленого слова — щоб помітити друге таке поспіль.
     streak: Option<Lang>,
     last_word_ms: Option<u64>,
+    /// `recent` і `streak` до останнього виправлення: повернути, якщо його скасують (див. `on_cancelled`).
+    before_fix: Option<(VecDeque<Lang>, Option<Lang>)>,
 }
 
 impl Session {
@@ -173,6 +175,7 @@ impl Session {
             }
             Verdict::Fix(fix) => {
                 let to = fix.to;
+                self.before_fix = Some((self.recent.clone(), self.streak));
                 // Людина пише мовою поточної розкладки, і це перше «чуже» слово поспіль — вкраплення.
                 if self.mode.allows(to) && self.dominant(2) == Some(cur) && self.streak != Some(to) {
                     embedded = true;
@@ -197,6 +200,16 @@ impl Session {
     /// Розкладку перемкнули ми (виправлення посеред слова): наступне слово в ній — не «користувач перемкнув сам».
     pub fn expect(&mut self, lang: Lang) {
         self.expected = Some(lang);
+    }
+
+    /// Виправлення, яке щойно запропонував `on_word`, не зробили (поле пароля, вибір людини): слово лишилося в
+    /// розкладці `cur`. Без цього наступне слово виглядало б як «розкладку перемкнула людина», і контекст зник би.
+    pub fn on_cancelled(&mut self, cur: Lang) {
+        if let Some((recent, streak)) = self.before_fix.take() {
+            self.recent = recent;
+            self.streak = streak;
+        }
+        self.expected = Some(cur);
     }
 
     /// Користувач сам переніс слово в розкладку `to` (подвійний Shift): це найпевніший сигнал про мову.
@@ -251,6 +264,23 @@ mod tests {
         let (out, layout) = run(&["папки", "через", "sftp", "для", "потрібно"], Lang::Uk);
         assert_eq!(out, ["папки", "через", "sftp*", "для", "потрібно"]);
         assert_eq!(layout, Lang::Uk);
+    }
+
+    #[test]
+    fn cancelled_fix_leaves_no_trace_in_the_context() {
+        let d = dicts();
+        let mut s = Session::new();
+        for (i, w) in ["hello", "world", "please"].iter().enumerate() {
+            s.on_word(&d, &keys_for(w, Lang::En).unwrap(), Lang::En, i as u64);
+        }
+        assert_eq!(s.ctx(), Some(Lang::En));
+        // «потрібно», набране англійською: рушій виправлення скасував — слово лишилося латиницею
+        let o = s.on_word(&d, &keys_for("потрібно", Lang::Uk).unwrap(), Lang::En, 10);
+        assert!(matches!(o.verdict, Verdict::Fix(_)) && o.switch_to == Some(Lang::Uk));
+        s.on_cancelled(Lang::En);
+        let o = s.on_word(&d, &keys_for("open", Lang::En).unwrap(), Lang::En, 20);
+        assert!(!o.switched_by_user);
+        assert_eq!(o.ctx, Some(Lang::En));
     }
 
     #[test]

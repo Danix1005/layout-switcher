@@ -1,6 +1,8 @@
 //! Правила для застосунків: де перемикач не втручається взагалі і де слова не можна писати в лог.
 //! Чиста логіка над іменем exe (без Windows), тому тестується на будь-якій ОС.
 
+use crate::keymap::Lang;
+
 /// Що робити у вікні застосунку.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppMode {
@@ -82,13 +84,25 @@ pub fn is_sensitive(exe: &str) -> bool {
     let n = exe.to_lowercase();
     n.starts_with('?')
         || is_remote_client(&n)
+        // Короткі назви — лише цілком або на початку: інакше сюди потрапляють TOTALCMD.EXE і wordpad.exe.
+        || n == "cmd.exe"
+        || n.starts_with("rdp")
+        || n.ends_with("freerdp.exe")
         || [
             "putty", "winbox", "keepass", "bitwarden", "1password", "lastpass", "winscp", "filezilla", "ssh", "vpn",
-            "terminal", "cmd.exe", "powershell", "pwsh", "conhost", "mintty", "bash", "rdp", "remote", "login",
-            "credential", "password", "authenticator",
+            "terminal", "powershell", "pwsh", "conhost", "mintty", "bash", "remote", "login", "credential",
+            "password", "authenticator",
         ]
         .iter()
         .any(|k| n.contains(k))
+}
+
+/// Чи може це слово бути паролем, набраним наосліп у терміналі (`sudo`, `ssh`). Поля пароля там нема, тож упізнати
+/// його ніяк, але прикмета є: єдине слово рядка, а за ним Enter. Пароль `ghbdsn` (українське слово, набране
+/// англійською розкладкою) не має стати «привіт», і вхід не має через це зламатися. Речення й команди з
+/// кількох слів виправляються як завжди; команда, набрана українською (`ді` -> `ls`), — теж.
+pub fn maybe_terminal_password(exe: &str, to: Lang, enter: bool, first_on_line: bool) -> bool {
+    enter && first_on_line && to == Lang::Uk && is_sensitive(exe)
 }
 
 /// Правила користувача + вбудовані.
@@ -187,6 +201,30 @@ mod tests {
         for exe in ["chrome.exe", "ms-teams.exe", "ChatGPT.exe", "WINWORD.EXE", "WinBox.exe", "putty.exe", "explorer.exe"] {
             assert_eq!(r.mode(exe), AppMode::Normal, "{exe}");
         }
+    }
+
+    #[test]
+    fn terminals_and_password_managers_are_sensitive_but_lookalikes_are_not() {
+        for exe in ["cmd.exe", "WindowsTerminal.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "putty.exe", "git-bash.exe",
+            "mintty.exe", "WinBox64.exe", "KeePassXC.exe", "CredentialUIBroker.exe", "rdpclip.exe", "wfreerdp.exe", "mstsc.exe",
+            "openvpn-gui.exe", "WinSCP.exe", "?"]
+        {
+            assert!(is_sensitive(exe), "{exe}");
+        }
+        for exe in ["wordpad.exe", "WordPress.com.exe", "TOTALCMD.EXE", "TOTALCMD64.EXE", "WINWORD.EXE", "chrome.exe", "Viber.exe",
+            "ms-teams.exe", "explorer.exe", "notepad.exe"]
+        {
+            assert!(!is_sensitive(exe), "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_lone_word_in_a_terminal_may_be_a_password() {
+        assert!(maybe_terminal_password("WindowsTerminal.exe", Lang::Uk, true, true));
+        assert!(!maybe_terminal_password("WindowsTerminal.exe", Lang::En, true, true)); // `ді` -> `ls`
+        assert!(!maybe_terminal_password("WindowsTerminal.exe", Lang::Uk, true, false)); // останнє слово речення
+        assert!(!maybe_terminal_password("WindowsTerminal.exe", Lang::Uk, false, true)); // пробіл: речення почалось
+        assert!(!maybe_terminal_password("Viber.exe", Lang::Uk, true, true));
     }
 
     #[test]

@@ -14,12 +14,14 @@
 //! У потоці хука клавіатури нічого повільного не робимо: лише позначки в пам'яті (`touch`) і черги.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use layout_switcher::detect::Dicts;
 use layout_switcher::keymap::{Key, Lang};
 use layout_switcher::learnfile::{format_date, key_of, merge, parse_line, Remembered};
+use layout_switcher::textfile;
 
 use crate::logger::{self, log_event};
 use crate::settings;
@@ -84,9 +86,14 @@ fn today() -> i64 {
     (settings::now() / 86_400) as i64
 }
 
-fn read_file(lang: Lang) -> Vec<(String, Option<i64>)> {
-    let Some(path) = file(lang) else { return Vec::new() };
-    std::fs::read_to_string(path).map(|t| t.lines().filter_map(parse_line).collect()).unwrap_or_default()
+/// Що зараз у файлі. `Ok(None)` — файлу нема; помилка — він є, але саме зараз не читається (його тримає інша програма).
+fn read_file(lang: Lang) -> io::Result<Option<Vec<(String, Option<i64>)>>> {
+    let Some(path) = file(lang) else { return Ok(None) };
+    match textfile::read(&path) {
+        Ok(text) => Ok(Some(text.lines().filter_map(parse_line).collect())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Додати вивчені раніше слова до словників; не вживані `FORGET_AFTER_DAYS` днів — забути.
@@ -97,7 +104,8 @@ pub(crate) fn load_into(d: &mut Dicts) -> (usize, usize, usize) {
     let mut forgotten = Vec::new();
     with_store(|s| {
         for (i, lang) in [Lang::En, Lang::Uk].into_iter().enumerate() {
-            for (word, used) in read_file(lang) {
+            // Не прочитався — цього разу працюємо без нього: запис нижче (`flush`) його слів не зачепить.
+            for (word, used) in read_file(lang).ok().flatten().unwrap_or_default() {
                 let used = match used {
                     Some(day) => day,
                     None => {
@@ -128,6 +136,7 @@ pub(crate) fn save(lang: Lang, word: String) {
     with_store(|s| {
         let k = (lang, key_of(&word));
         s.fresh.insert(k.clone());
+        s.forgotten.remove(&k);
         s.last = Some(k.clone());
         s.entries.insert(k, Entry { word, used: today() });
         s.dirty.insert(lang);
@@ -158,8 +167,17 @@ pub(crate) fn flush() {
         }
         let Some(path) = file(lang) else { continue };
         // Що зараз у файлі: користувач міг щось видалити (тоді й ми забуваємо) або дописати (лишаємо).
-        let exists = path.exists();
-        let on_disk = if exists { read_file(lang) } else { Vec::new() };
+        let on_disk = match read_file(lang) {
+            Ok(d) => d,
+            Err(e) => {
+                // «Не читається» — не те саме, що «порожній»: запис зараз стер би все вивчене раніше.
+                with_store(|s| s.dirty.insert(lang)); // спробуємо наступного разу
+                log_event("learned_busy", vec![("lang", format!("{lang:?}")), ("error", e.to_string())]);
+                continue;
+            }
+        };
+        let exists = on_disk.is_some();
+        let on_disk = on_disk.unwrap_or_default();
         let lines = with_store(|s| {
             let fresh: HashSet<String> = s.fresh.iter().filter(|(l, _)| *l == lang).map(|(_, k)| k.clone()).collect();
             let forgotten: HashSet<String> =
@@ -182,13 +200,7 @@ pub(crate) fn flush() {
         for (w, used) in lines {
             text.push_str(&format!("{w}\t{}\n", format_date(used)));
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Спершу в тимчасовий файл, потім — на місце: щоб збій посеред запису не зіпсував словник.
-        let tmp = path.with_extension("txt.tmp");
-        if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if textfile::write(&path, &text).is_err() {
             with_store(|s| s.dirty.insert(lang)); // спробуємо наступного разу
         }
     }
@@ -206,9 +218,10 @@ pub(crate) fn forget_last() -> Option<String> {
         s.fresh.remove(&k);
         let e = s.entries.remove(&k)?;
         s.dirty.insert(k.0);
-        Some((k.0, e.word))
+        let lang = k.0;
+        s.forgotten.insert(k); // якщо файл зараз зайнятий, слово прибере наступний запис
+        Some((lang, e.word))
     })?;
-    // Слова вже нема в пам'яті, тож запис його не поверне, навіть якщо у файлі воно є.
     remove_from_file(lang, &word);
     if let Ok(mut q) = FORGETS.lock() {
         q.push((lang, word.clone()));
@@ -224,10 +237,10 @@ pub(crate) fn forget_last() -> Option<String> {
 fn remove_from_file(lang: Lang, word: &str) {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = file(lang) else { return };
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = textfile::read(&path) else { return };
     let k = key_of(word);
     let kept: Vec<&str> = text.lines().filter(|l| parse_line(l).is_none_or(|(w, _)| key_of(&w) != k)).collect();
-    let _ = std::fs::write(&path, kept.join("\n") + "\n");
+    let _ = textfile::write(&path, &(kept.join("\n") + "\n"));
 }
 
 /// Забрати слова, які треба прибрати зі словників (з потоку хука: не чекаємо, якщо черга зайнята).

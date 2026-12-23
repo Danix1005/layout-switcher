@@ -842,7 +842,7 @@ const BUILTIN_IT: &str = include_str!("../dict/en_it.txt");
 const BUILTIN_NAMES: &str = include_str!("../dict/en_names.txt");
 
 fn read_words(path: &Path) -> io::Result<Vec<String>> {
-    Ok(words_of(&std::fs::read_to_string(path)?))
+    Ok(words_of(&crate::textfile::read(path)?))
 }
 
 /// Слова зі списку: і «слово», і «слово частота»; `#` — коментар. Порядок рядків = порядок частотності.

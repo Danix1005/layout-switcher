@@ -153,7 +153,7 @@ fn run(opts: Options) {
     let (n_learned_en, n_learned_uk, n_forgot) = learned::load_into(&mut dicts);
 
     let rules = beside_exe("apps-off.txt")
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| layout_switcher::textfile::read(&p).ok())
         .map(|t| AppRules::from_user_list(&t))
         .unwrap_or_default();
     let n_off = rules.user_count();
