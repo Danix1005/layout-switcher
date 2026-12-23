@@ -1,0 +1,49 @@
+# Жива перевірка на справжній Windows. Викликають ci.yml (кожен пуш) і release.yml (перед чернеткою релізу) — з уже
+# зібраним exe. Програму запускає й «набирає» в ній текст examples/e2e_windows.rs: він натискає клавіші у власному
+# вікні й звіряє, що вийшло на екрані. Під Wine другої розкладки нема, тож помилку на кшталт 0.9.6 (програма не
+# знаходила українську розкладку й не запускалась) видно лише тут.
+name: Windows
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Артефакт із layout-switcher.exe, текою dict і e2e_windows.exe
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: Жива перевірка
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # (тексти в цих двох кроках — латиницею: їх виконує Windows PowerShell 5.1)
+      - name: Скрипти tools/*.ps1 читаються у Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem tools\*.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=tools/$($f.Name),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
+          }
+          exit $bad
+      - name: Українська розкладка
+        shell: powershell
+        run: |
+          $list = New-WinUserLanguageList en-US
+          $list.Add('uk')
+          Set-WinUserLanguageList $list -Force
+          Get-WinUserLanguageList | ForEach-Object { "$($_.LanguageTag): $($_.InputMethodTips -join ' ')" }
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: app
+      - name: Набір, розкладки, подвійний Shift, паролі, термінал
+        shell: cmd
+        run: app\e2e_windows.exe app\layout-switcher.exe

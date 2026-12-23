@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, try-windows]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -22,4 +25,19 @@ jobs:
       - name: Тести бібліотеки
         run: cargo test --locked --lib
       - name: Збирання exe для Windows
-        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-gnu --bin layout-switcher --example e2e_windows
+          mkdir -p app
+          cp target/x86_64-pc-windows-gnu/release/layout-switcher.exe target/x86_64-pc-windows-gnu/release/examples/e2e_windows.exe app/
+          cp -r dict app/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-app
+          path: app
+          retention-days: 3
+
+  windows:
+    needs: test
+    uses: ./.github/workflows/windows.yml
+    with:
+      artifact: windows-app
