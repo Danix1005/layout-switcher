@@ -561,29 +561,30 @@ mod drive {
         ("вивчені слова не губляться: файл в ANSI, файл зайнятий", |a| {
             use std::os::windows::fs::OpenOptionsExt;
             let file = a.learned_file("learned_uk.txt");
-            let learn = |tail: &str| {
+            // Початки слів різні: початок уже вивченого слова програма виправила б сама, без подвійного Shift.
+            let learn = |head: &str| {
                 let f = a.form("form.exe", a.en, 0)?;
-                keys("zyxq");
+                keys(head);
                 double_shift(None);
-                keys(&format!("{tail} hello "));
+                keys("wvf hello ");
                 f.expect_layout(a.en)
             };
             // Слово, дописане в Блокноті й збережене в «ANSI» (Windows-1251): «мійтермін»
             let ansi = b"\xEC\xB3\xE9\xF2\xE5\xF0\xEC\xB3\xED\r\n";
             std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::write(&file, ansi).map_err(|e| e.to_string())?;
-            learn("wvf")?; // «янчйцма»
+            learn("vxzq")?;
             let has = |w: &str| a.learned().contains(w);
-            if !wait(|| has("янчйцма")) || !has("мійтермін") {
+            if !wait(|| has("мчяйцма")) || !has("мійтермін") {
                 return Err(format!("після ANSI у файлі: {}", a.learned()));
             }
             // Інша програма тримає файл — писати не можна, але й стерти нічого не можна
             let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).map_err(|e| e.to_string())?;
-            learn("wvd")?; // «янчйцмв»
+            learn("bxzq")?;
             ms(500);
             drop(lock);
-            learn("wvs")?; // «янчйцмі» — і заразом записується відкладене
-            (wait(|| has("янчйцмі")) && has("янчйцмв") && has("янчйцма") && has("мійтермін"))
+            learn("jxzq")?; // заразом записується й відкладене
+            (wait(|| has("очяйцма")) && has("ичяйцма") && has("мчяйцма") && has("мійтермін"))
                 .then_some(())
                 .ok_or_else(|| format!("після зайнятого файлу: {}", a.learned()))
         }),
