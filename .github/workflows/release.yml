@@ -1,8 +1,9 @@
 # Випуск: піднімаєш version у Cargo.toml, додаєш розділ «## X.Y.Z» у CHANGELOG.md і пушиш у main. Якщо релізу vX.Y.Z
-# ще нема, ця збірка проганяє тести, збирає exe для Windows, пакет і SHA256SUMS і викладає ЧЕРНЕТКУ релізу vX.Y.Z.
-# Чернетки програма не бачить: на комп'ютері з токеном tools/sign-release.ps1 підписує exe, замінює файли й публікує
-# реліз (тоді GitHub і створює тег vX.Y.Z) — і лише тоді програма оновлюється. Пуш без зміни версії нічого не
-# випускає. Тег vX.Y.Z, запушений вручну, теж працює (X.Y.Z має збігатися з version у Cargo.toml).
+# ще нема, ця збірка проганяє тести, збирає exe для Windows, пакет і SHA256SUMS, перевіряє цей exe набором на справжній
+# Windows (windows.yml) і викладає ЧЕРНЕТКУ релізу vX.Y.Z. Чернетки програма не бачить: на комп'ютері з токеном
+# tools/sign-release.ps1 підписує exe, замінює файли й публікує реліз (тоді GitHub і створює тег vX.Y.Z) — і лише тоді
+# програма оновлюється. Пуш без зміни версії нічого не випускає. Тег vX.Y.Z, запушений вручну, теж працює (X.Y.Z має
+# збігатися з version у Cargo.toml).
 name: Release
 
 on:
@@ -10,25 +11,29 @@ on:
     branches: [main]
     tags: ["v*"]
 
+# Право щось змінювати має лише завдання, якому воно потрібне: чужий код (залежності) збирається без нього.
 permissions:
-  contents: write
-  id-token: write      # підтвердження походження (attestation): хто, з якого коміту й яким workflow зібрав файли
-  attestations: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  version:
+    name: Чи потрібен випуск
     runs-on: ubuntu-24.04
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: write # чернетку (раптом вона вже є) GitHub показує лише тим, хто може писати
+    outputs:
+      ver: ${{ steps.ver.outputs.ver }}
+      need: ${{ steps.ver.outputs.need }}
     steps:
       - uses: actions/checkout@v7
-
       - name: Версія й перевірки
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ver=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "ver=$ver" >> "$GITHUB_OUTPUT"
@@ -48,8 +53,14 @@ jobs:
             echo "::error::У CHANGELOG.md нема розділу «## $ver»"; exit 1
           fi
 
+  build:
+    name: Тести, збирання, пакет
+    needs: version
+    if: needs.version.outputs.need == 'yes'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
       - name: Інструменти для збирання під Windows
-        if: steps.ver.outputs.need == 'yes'
         timeout-minutes: 40
         run: |
           # Лише варіант win32 (без posix: удвічі менше завантажувати — дзеркало Ubuntu на раннерах буває
@@ -58,15 +69,53 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
-
-      - name: Тести, збирання, пакет
-        if: steps.ver.outputs.need == 'yes'
+      - name: Тести, exe, пакет
         run: bash tools/package.sh
+      - name: Файли для перевірки на Windows
+        run: bash tools/windows-test.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-test
+          path: dist/test
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 3
+
+  # Той самий exe, що піде в чернетку, спершу «набирає» на справжній Windows: 0.9.6 на частині комп'ютерів не запускалась.
+  windows:
+    name: Windows
+    needs: build
+    uses: ./.github/workflows/windows.yml
+    with:
+      artifact: windows-test
+
+  draft:
+    name: Чернетка релізу
+    needs: [version, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write     # підтвердження походження (attestation): хто, з якого коміту й яким workflow зібрав файли
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VER: ${{ needs.version.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist/release
+      - name: Файли цілі
+        run: cd dist/release && sha256sum --check --strict SHA256SUMS
 
       # tools/sign-release.ps1 перед підписом перевіряє (gh attestation verify), що файли чернетки зібрав саме цей
       # workflow з гілки main: файл, підкладений у чернетку вручну, токеном не підпишеться.
       - name: Підтвердження походження файлів
-        if: steps.ver.outputs.need == 'yes'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -74,22 +123,19 @@ jobs:
             dist/release/layout-switcher-windows.zip
 
       - name: Опис релізу з CHANGELOG.md
-        if: steps.ver.outputs.need == 'yes'
         run: |
-          awk -v v="## ${{ steps.ver.outputs.ver }}" '$0==v {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          awk -v v="## $VER" '$0==v {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           test -s notes.md
 
-      - name: Чернетка релізу (публікує tools/sign-release.ps1 після підпису)
-        if: steps.ver.outputs.need == 'yes'
+      - name: Чернетка (публікує tools/sign-release.ps1 після підпису)
         run: |
-          ver="${{ steps.ver.outputs.ver }}"
-          gh release create "v$ver" \
+          gh release create "v$VER" --repo "$GITHUB_REPOSITORY" \
             dist/release/layout-switcher.exe \
             dist/release/layout-switcher-windows.zip \
             dist/release/SHA256SUMS \
-            --draft --target "$GITHUB_SHA" --title "layout-switcher $ver" --notes-file notes.md
-          echo "::notice::Чернетку v$ver створено. Підписати й опублікувати: powershell -ExecutionPolicy Bypass -File tools\\sign-release.ps1"
+            --draft --target "$GITHUB_SHA" --title "layout-switcher $VER" --notes-file notes.md
+          echo "::notice::Чернетку v$VER створено. Підписати й опублікувати: powershell -ExecutionPolicy Bypass -File tools\\sign-release.ps1"
           {
-            echo "### Чернетка v$ver готова"
+            echo "### Чернетка v$VER готова"
             echo "Програма її ще не бачить. На комп'ютері з токеном: \`powershell -ExecutionPolicy Bypass -File tools\\sign-release.ps1\`"
           } >> "$GITHUB_STEP_SUMMARY"

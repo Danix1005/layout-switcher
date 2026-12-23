@@ -9,30 +9,36 @@
   виправлення посеред слова). `src/engine.rs` — стан набору й рішення. `src/keymap.rs`, `src/win.rs` — розкладки
   (мова визначається за символом клавіші F через `ToUnicodeEx`, запасний шлях — за ідентифікатором мови).
 - `src/learned.rs` + `src/learnfile.rs` — вивчені слова (`%APPDATA%\layout-switcher\learned_*.txt`, забування через 90 днів).
+  Файли, які людина править у Блокноті, читати й писати лише через `src/textfile.rs` (кодування, запис без огризків).
 - `src/logger.rs` — діагностичний лог (`--log`, `--log-words`), ротація, вікно слів 7 днів. `src/privacy.rs` — що не писати.
 - `src/update.rs`, `src/updater.rs` — оновлення з GitHub Releases (`releases/latest`, SHA256SUMS, відкат);
-  `src/signature.rs` — підпис нової версії (WinVerifyTrust; та сама компанія, що підписала копію, яка працює).
+  `src/signature.rs` — підпис нової версії (WinVerifyTrust; та сама компанія, що підписала копію, яка працює); номер
+  версії всередині exe має збігатися з номером релізу.
 - `dict/` — словники; `en_it.txt` і `en_names.txt` вшиті в exe (`include_str!`). Нові терміни перевіряти
   `cargo run --release --example terms -- файл.txt` і `--example audit` (не має псувати правильно набрані укр. слова).
-- `examples/` — `replay` (прогнати записаний лог через поточний детектор), `simulate`, `simulate_early`, `audit*`.
+- `examples/` — `e2e_windows` (жива перевірка, див. нижче), `replay` (прогнати записаний лог через поточний детектор), `simulate`, `simulate_early`, `audit*`.
 
 ## Збірка й тести (Windows)
-- `cargo build --release`, `cargo test --release --lib` (139 тестів). Потрібні Rust (rustup) і MSVC Build Tools.
-- CI (`.github/workflows/ci.yml`) і реліз збираються на Ubuntu під `x86_64-pc-windows-gnu`.
+- `cargo build --release`, `cargo test --release --lib` (146 тестів). Потрібні Rust (rustup) і MSVC Build Tools.
+- CI (`.github/workflows/ci.yml`) і реліз збираються на Ubuntu під `x86_64-pc-windows-gnu`, а зібраний exe перевіряється
+  набором на справжній Windows (`windows.yml`: `examples/e2e_windows.rs`, ~2 хв). Нову поведінку, яку видно користувачеві,
+  додавати туди сценарієм. Спробувати без випуску: pull request або пуш у `main` без зміни версії.
 - Урок 0.9.6: зміни у визначенні розкладок перевіряти на справжній Windows і завжди лишати запасний шлях —
   0.9.6 після оновлення не запускалась (виправлено в 0.9.7 разом з автоматичним відкатом оновлення).
 
 ## Випуск
 1. Підняти `version` у `Cargo.toml` (і `Cargo.lock`), додати `## X.Y.Z` у `CHANGELOG.md` (текст стане описом релізу;
    `[full-package]`, якщо змінились великі словники), оновити версію в README й `package/ЧИТАЙ.txt`.
-2. Пуш у `main` → `release.yml` збирає й викладає **чернетку** `vX.Y.Z` (програма чернеток не бачить). Пуш без зміни
+2. Пуш у `main` → `release.yml` збирає, перевіряє на справжній Windows і викладає **чернетку** `vX.Y.Z` (програма чернеток не бачить). Пуш без зміни
    версії нічого не випускає. Теги вручну не пушити — тег створює публікація.
 3. Підпис і публікація: `powershell -ExecutionPolicy Bypass -File tools\sign-release.ps1` (`-DryRun` — підписати лише
    локальну копію). Сертифікат DigiCert на токені SafeNet eToken; **PIN вводить тільки Bohdan у вікні SafeNet** — ніколи
    не просити й не набирати його. Токен може бути в іншому ПК (RDP зі «Смарт-картками»). Готовність ПК —
    `tools\check-sign-env.ps1` (звіт `tools\sign-check.txt`), протокол підпису — `tools\sign-release.log`.
    Фоновий `tools\sign-watch.ps1` (ставить `tools\install-sign-watch.ps1`) сам пропонує підписати нову чернетку.
-   Скрипт сам перевіряє походження чернетки (`gh attestation verify`) і те, що підписана програма визнає свій підпис.
+   Скрипт сам перевіряє походження чернетки (`gh attestation verify`), версію всередині exe і те, що підписана програма
+   визнає свій підпис. Обірвалося викладання — він друкує команду з `-Resume <тека>`. Зміни в скрипті перевіряє
+   `tools\test-sign-release.ps1` (CI, підставний GitHub).
    Без підпису не публікувати: копії від 0.9.10 такий реліз не поставлять.
 4. Після публікації перевірити: `releases/latest` = нова версія, `SHA256SUMS` збігаються, exe підписаний.
 

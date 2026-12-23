@@ -60,7 +60,8 @@ function Reset-Draft {
 
 # Запустити скрипт: @{ Code; Text }
 function Invoke-Sign([hashtable]$params) {
-    $all = @{ Repo = "test/test"; Thumbprint = $Thumbprint; Version = $version } + $params
+    $all = @{ Repo = "test/test"; Thumbprint = $Thumbprint; Version = $version }
+    foreach ($k in $params.Keys) { $all[$k] = $params[$k] }
     $text = (& $script @all *>&1 | Out-String)
     return @{ Code = $LASTEXITCODE; Text = $text }
 }
