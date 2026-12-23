@@ -5,8 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
+    name: Тести й збирання
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -19,7 +23,40 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
-      - name: Тести бібліотеки
-        run: cargo test --locked --lib
-      - name: Збирання exe для Windows
-        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+      - name: Тести, exe, пакет
+        run: bash tools/package.sh
+      - name: Файли для перевірки на Windows
+        run: bash tools/windows-test.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-test
+          path: dist/test
+          retention-days: 3
+
+  windows:
+    name: Windows
+    needs: test
+    uses: ./.github/workflows/windows.yml
+    with:
+      artifact: windows-test
+
+  sign-script:
+    name: Скрипт підпису
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-test
+          path: test
+      - name: tools/sign-release.ps1 проти підставного GitHub
+        shell: powershell
+        run: |
+          # Self-signed certificate, trusted on this throwaway machine only
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=LS Test, O=LS Test Company, C=UA' -CertStoreLocation Cert:\CurrentUser\My
+          $root = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+          $root.Open('ReadWrite'); $root.Add($cert); $root.Close()
+          & tools\test-sign-release.ps1 -Files test\release -Thumbprint $cert.Thumbprint
+          exit $LASTEXITCODE
