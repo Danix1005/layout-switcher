@@ -240,7 +240,6 @@ unsafe fn scan(vk: u16) -> u16 {
     MapVirtualKeyW(vk as u32, 0) as u16
 }
 
-/// Modifier+Insert (Insert — розширена клавіша).
 /// Де Ctrl+Shift+← виділяє не текст: таблиці (діапазон клітинок), файлові менеджери (файли).
 fn word_fallback_ok(exe: &str) -> bool {
     let e = exe.to_lowercase();
@@ -285,6 +284,7 @@ unsafe fn collapse_right() {
     SendInput(v.len() as u32, v.as_ptr(), std::mem::size_of::<INPUT>() as i32);
 }
 
+/// Modifier+Insert (Insert — розширена клавіша).
 unsafe fn send_chord(modifier: u16, key: u16) {
     let v: Vec<INPUT> = vec![
         key_input(modifier, scan(modifier), 0),

@@ -80,7 +80,7 @@ pub(crate) fn lang_of(hkl: isize) -> Option<Lang> {
 }
 
 /// Мова за HKL: англійська чи українська (інші — не наші).
-fn lang_by_id(hkl: isize) -> Option<Lang> {
+pub(crate) fn lang_by_id(hkl: isize) -> Option<Lang> {
     match (hkl as usize) & 0x3FF {
         0x09 => Some(Lang::En),
         0x22 => Some(Lang::Uk),

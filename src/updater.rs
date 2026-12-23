@@ -2,8 +2,9 @@
 //! перезапуск. Мережа — у фонових потоках, вікна й меню — у головному (див. `tray.rs`).
 //!
 //! Ставиться лише те, що користувач підтвердив кліком. Файл перед запуском перевіряється: адреса, розмір,
-//! SHA-256 зі списку `SHA256SUMS` того самого релізу (логіка й тести — `layout_switcher::update`) і цифровий
-//! підпис: нова версія має бути підписана тією самою компанією, що й копія, яка зараз працює (`signature.rs`).
+//! SHA-256 зі списку `SHA256SUMS` того самого релізу (логіка й тести — `layout_switcher::update`), цифровий
+//! підпис — нова версія має бути підписана тією самою компанією, що й копія, яка зараз працює (`signature.rs`), — і
+//! номер версії всередині файлу: він має збігатися з номером релізу.
 //!
 //! Заміна запущеного exe: Windows не дає перезаписати файл, що виконується, але дозволяє його перейменувати.
 //! Тож `layout-switcher.exe` -> `layout-switcher.exe.old`, новий файл стає на його місце, запускаємо його з
@@ -13,7 +14,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use layout_switcher::sha256;
 use layout_switcher::update::{self, Publisher, Source, Update};
 
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONQUESTION, MB_YESNO};
 
@@ -75,6 +77,15 @@ pub(crate) fn source() -> Option<Source> {
     Some(Source::github(&owner, &repo))
 }
 
+/// Версія, з якою порівнюємо реліз.
+fn own_version() -> String {
+    #[cfg(feature = "update-test")]
+    if let Ok(v) = std::env::var("LS_UPDATE_VERSION") {
+        return v; // перевірка вдає, що працює старіша версія: тоді для неї досить однієї збірки
+    }
+    VERSION.to_string()
+}
+
 fn log(stage: &str, result: &str, extra: &str) {
     // У журнал йдуть лише адреси, версії й помилки мережі — набраного тексту тут нема, тож маскувати нічого.
     log_event("update", vec![("stage", stage.to_string()), ("result", result.to_string()), ("info", extra.to_string())]);
@@ -90,7 +101,7 @@ fn fetch(src: &Source) -> Result<Option<Update>, String> {
     };
     let text = String::from_utf8(body).map_err(|_| "відповідь GitHub не в UTF-8".to_string())?;
     let rel = update::parse_release(&text)?;
-    update::evaluate(VERSION, &rel, src)
+    update::evaluate(&own_version(), &rel, src)
 }
 
 fn run_check(manual: bool) {
@@ -282,6 +293,32 @@ fn verify_publisher(path: &Path, own: &Publisher) -> Result<(), Fail> {
     }
 }
 
+/// Номер версії, записаний у ресурсах exe (його ставить `build.rs`). `None` — його там нема.
+fn file_version(path: &Path) -> Option<[u16; 4]> {
+    let name = win::wide(&path.to_string_lossy());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)]; // u32 — щоб структура нижче лежала вирівняно
+        if GetFileVersionInfoW(name.as_ptr(), 0, size, buf.as_mut_ptr() as *mut _) == 0 {
+            return None;
+        }
+        let (mut info, mut len) = (null_mut(), 0u32);
+        let root = win::wide("\\");
+        if VerQueryValueW(buf.as_ptr() as *const _, root.as_ptr(), &mut info, &mut len) == 0
+            || info.is_null()
+            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let v = (info as *const VS_FIXEDFILEINFO).read_unaligned();
+        let (hi, lo) = (v.dwFileVersionMS, v.dwFileVersionLS);
+        Some([(hi >> 16) as u16, hi as u16, (lo >> 16) as u16, lo as u16])
+    }
+}
+
 /// `--check-signature=ФАЙЛ`: чи поставило б автооновлення цей exe. Для `tools/sign-release.ps1`: щойно підписана
 /// програма перевіряє сама себе ще до публікації. Код виходу: 0 — так, 1 — ні, 3 — сама ця копія без підпису.
 /// Рядок у stdout — лише ASCII: Windows PowerShell читає його в кодуванні консолі.
@@ -344,6 +381,10 @@ fn download_and_swap(u: &Update) -> Result<(), Fail> {
             log("install", "signature_ok", "");
         }
         None => log("install", "signature_skipped", "ця копія без підпису"),
+    }
+    if let Err(e) = update::verify_version(u.version, file_version(&new_path)) {
+        let _ = fs::remove_file(&new_path);
+        return Err(fail(format!("{e}. Це не та програма, яку обіцяє реліз.")));
     }
 
     // 3. Підміна: запущений exe можна перейменувати, але не перезаписати

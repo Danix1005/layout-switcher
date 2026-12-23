@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
-use layout_switcher::apps::{is_sensitive, AppMode, AppRules, OffReason};
+use layout_switcher::apps::{is_sensitive, maybe_terminal_password, AppMode, AppRules, OffReason};
 use layout_switcher::detect::{single_letter_fix, Dicts, Verdict};
 use layout_switcher::keymap::{counter_index, counter_next, is_key_run};
 use layout_switcher::hotkey::DoubleShift;
@@ -85,7 +85,8 @@ pub(crate) struct State {
     start: Instant,
     /// В якій розкладці зараз ВИГЛЯДАЄ слово, що набирається (від неї рахуємо «в яку перемкнути»).
     shown: Option<Lang>,
-    /// Щойно завершене слово (до першої наступної клавіші/кліку): його теж можна виправити вручну.
+    /// Слово, щойно завершене пробілом (до першої наступної клавіші/кліку): його теж можна виправити вручну. Після
+    /// Enter і Tab не запам'ятовуємо: повідомлення вже пішло або курсор уже в іншому полі чи клітинці.
     last: Option<LastToken>,
     /// Перебіг набору в цьому вікні: мова останніх слів, чи перемикати розкладку (див. session.rs).
     session: Session,
@@ -140,6 +141,10 @@ pub(crate) struct State {
     restored_touched: bool,
     /// Двобуквені слова, які людина переносила вручну (`ЦП` -> `WG`): з другого разу — вчимо.
     short_seen: Vec<(String, Lang)>,
+    /// На цьому рядку вже набрано слово з пробілом (для терміналів, див. `apps::maybe_terminal_password`).
+    line_started: bool,
+    /// Щойно було «слово, Tab»: курсор, мабуть, уже в іншому полі, і подвійний Shift не має чіпати його вміст.
+    after_tab: bool,
 }
 
 /// Стільки зростань скан-коду рівно на 1 поспіль (тобто 7 клавіш підряд по порядку на клавіатурі) —
@@ -174,8 +179,6 @@ struct LastToken {
     keys: Vec<Key>,
     /// В якій розкладці слово виглядає на екрані (після автовиправлення — цільова).
     shown: Lang,
-    /// Пробіл або Tab, який ми набрали після слова (Enter не запам'ятовуємо: у чаті повідомлення вже пішло).
-    boundary: u32,
     /// Слово виправив автомат: подвійний Shift на ньому — це скасування.
     auto_fixed: bool,
     /// Коли слово закінчилось (пробіл).
@@ -267,6 +270,8 @@ impl State {
             restored: false,
             restored_touched: false,
             short_seen: Vec::new(),
+            line_started: false,
+            after_tab: false,
         }
     }
 
@@ -281,8 +286,12 @@ impl State {
         }
     }
 
-    /// Запам'ятати точний HKL, яким користувач насправді друкує (напр. «Українська (розширена)»).
+    /// Запам'ятати точний HKL, яким користувач насправді друкує (напр. «Українська (розширена)»). Не для розкладок, чия
+    /// назва бреше («українська + клавіатура США», 04090422): на них самі не перемикаємо, якщо є справжня.
     fn remember(&mut self, lang: Lang, hkl: isize) {
+        if win::lang_by_id(hkl) != Some(lang) && win::lang_by_id(self.hkl(lang)) == Some(lang) {
+            return;
+        }
         match lang {
             Lang::En => self.hkl_en = hkl,
             Lang::Uk => self.hkl_uk = hkl,
@@ -305,6 +314,8 @@ impl State {
         self.blind = false;
         self.restored = false;
         self.restored_touched = false;
+        self.line_started = false;
+        self.after_tab = false;
     }
 
     /// Позначки про слово, якого вже нема на екрані (стерли до кінця або курсор пішов деінде).
@@ -603,13 +614,13 @@ pub(crate) fn init(state: State) {
     ST.with(|c| *c.borrow_mut() = Some(state));
 }
 
-/// Подія клавіатури (не наша власна). Повертає true, якщо клавішу треба «з'їсти»:
-/// ми самі надрукуємо замість неї що треба.
 /// Shift, Ctrl, Alt, Win: антивірус їх не підмінює, і в «лічильник» вони не входять.
 fn is_modifier(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0x14)
 }
 
+/// Подія клавіатури (не наша власна). Повертає true, якщо клавішу треба «з'їсти»:
+/// ми самі надрукуємо замість неї що треба.
 pub(crate) fn on_key(vk: u32, _sc: u32, is_down: bool, is_up: bool, injected: bool) -> bool {
     let job = with_state(|st| {
         st.last_key_at = Instant::now();
@@ -796,14 +807,14 @@ unsafe fn manual(st: &mut State, src: &'static str) -> Option<Job> {
         return Some(job);
     }
 
-    // 2) щойно набране слово (після пробілу/Tab) — після автовиправлення це «скасувати»
+    // 2) щойно набране слово (після пробілу) — після автовиправлення це «скасувати»
     if let Some(last) = st.last.clone() {
         let since = st.since_auto_fix();
         if last.auto_fixed && since < RACE_MS {
             st.log_noop(src, "just_fixed"); // те саме, що й вище, але виправив пробіл
             return None;
         }
-        let job = st.manual_token(src, "last", &last.keys, last.shown, Some(last.boundary), hkl_now);
+        let job = st.manual_token(src, "last", &last.keys, last.shown, Some(SPACE), hkl_now);
         if let Some(l) = st.last.as_mut() {
             l.shown = job.to; // повторне натискання перемкне назад
             l.auto_fixed = false;
@@ -812,12 +823,22 @@ unsafe fn manual(st: &mut State, src: &'static str) -> Option<Job> {
         // Повторне натискання на тому самому слові повертає як було: користувач передумав — нічого не вчимо.
         st.pending_learn = match st.pending_learn.take() {
             Some(_) => None,
+            // Поле пароля (або ще не знаємо, чи воно): не вчимо. Питаємо тут, а не коли почнеться наступне слово:
+            // тоді курсор може бути вже в іншому полі.
+            None if !password::known_not_password(st.fg as HWND) => None,
             // Швидке «скасування» не вчимо: це могла бути та сама гонка з автоматом.
             None if last.auto_fixed && since.min(last.at.elapsed().as_millis()) < RACE_MS => None,
             None => Some(PendingLearn { keys: last.keys.clone(), lang: job.to, revert: last.auto_fixed }),
         };
         st.prev1 = None;
         return Some(job);
+    }
+
+    // Слово, Tab і подвійний Shift: виправити хотіли те слово, а курсор уже в іншому полі чи клітинці (і Tab міг
+    // виділити весь його вміст). Не чіпаємо нічого.
+    if st.after_tab {
+        st.log_noop(src, "after_tab");
+        return None;
     }
 
     // 3) виділений фрагмент — у фоновому потоці (чекає на застосунок, хук блокувати не можна).
@@ -902,10 +923,15 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
         return None;
     }
 
-    // Лівий Shift: стежимо за «чистими» натисканнями (подвійне натискання = ручне виправлення).
+    // Лівий Shift: стежимо за «чистими» натисканнями (подвійне натискання = ручне виправлення). Із затиснутим Ctrl,
+    // Alt чи Win це сполучення (так перемикають розкладку), а наш Backspace пішов би у вікно як Ctrl+Backspace.
     if vk == LSHIFT {
-        let now = st.now_ms();
-        st.dshift.on_shift_down(now);
+        if down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
+            st.dshift.on_other();
+        } else {
+            let now = st.now_ms();
+            st.dshift.on_shift_down(now);
+        }
         return None;
     }
     st.dshift.on_other(); // будь-яка інша клавіша ламає «чисте» натискання
@@ -945,6 +971,7 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
     let ctrl = down(VK_CONTROL);
     let alt = down(VK_MENU);
     let win_key = down(VK_LWIN) || down(VK_RWIN);
+    let after_tab = std::mem::take(&mut st.after_tab);
 
     // AltGr (= Ctrl+Alt): наприклад ґ на AltGr+Г. Таке слово не чіпаємо до кінця.
     if ctrl && alt && !win_key {
@@ -963,12 +990,16 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
         st.pending_learn = None;
         st.forget_word_marks();
         st.blind = false; // Ctrl+A, Ctrl+V…: наступна літера — вже не продовження стертого слова
+        st.line_started = false;
         st.prev1 = None;
         return None;
     }
 
     match vk {
-        PAUSE => manual(st, "pause"), // Pause/Break — те саме, що подвійний Shift (запасна клавіша)
+        PAUSE => {
+            st.after_tab = after_tab;
+            manual(st, "pause") // Pause/Break — те саме, що подвійний Shift (запасна клавіша)
+        }
         BACK => {
             st.pending_learn = None; // стирає щойно перенесене — значить, не те
             if st.keys.is_empty() {
@@ -1004,9 +1035,12 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
             let blind = std::mem::take(&mut st.blind);
             st.restored = false;
             let restored_touched = std::mem::take(&mut st.restored_touched);
+            let first_on_line = !st.line_started;
+            st.line_started = vk != RETURN && (st.line_started || !keys.is_empty());
             if keys.is_empty() {
                 return None;
             }
+            st.after_tab = vk == TAB;
             st.shown = None;
             let (lang, hkl_now) = win::layout_now();
             // Якщо слово переносили посеред набору, на екрані воно в тій розкладці, навіть коли вікно її не ввімкнуло.
@@ -1042,26 +1076,30 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
                 to = None;
                 log_event("password_skip", vec![("exe", st.fg_exe.clone()), ("at", "word".into()), ("why", password::why(st.fg as HWND).into())]);
             }
+            // Термінал: пароль набирають наосліп, окремим рядком.
+            if to.is_some_and(|to| maybe_terminal_password(&st.fg_exe, to, vk == RETURN, first_on_line)) {
+                to = None;
+                log_event("password_skip", vec![("exe", st.fg_exe.clone()), ("at", "word".into()), ("why", "terminal".into())]);
+            }
+            if to.is_none() && matches!(out.verdict, Verdict::Fix(_)) {
+                st.session.on_cancelled(cur);
+            }
             // Вивчене слово знадобилося (набране чи виправлене) — не забувати його.
             let final_lang = to.unwrap_or(cur);
             learned::touch(final_lang, &render(&keys, final_lang));
             // Запам'ятовуємо слово, щоб подвійний Shift міг виправити (або скасувати виправлення) вже після пробілу.
-            st.last = if vk == RETURN {
-                None
-            } else {
-                Some(LastToken {
-                    keys: keys.clone(),
-                    shown: to.unwrap_or(cur),
-                    boundary: vk,
-                    auto_fixed: to.is_some() || (early && mid.is_none()),
-                    at: Instant::now(),
-                    partial: blind,
-                    touched: to.is_some() || early || mid.is_some(),
-                })
-            };
+            st.last = (vk == SPACE).then(|| LastToken {
+                keys: keys.clone(),
+                shown: to.unwrap_or(cur),
+                auto_fixed: to.is_some() || (early && mid.is_none()),
+                at: Instant::now(),
+                partial: blind,
+                touched: to.is_some() || early || mid.is_some(),
+            });
             // Слово, яке переносили вручну посеред набору, дописано: запам'ятаємо, коли користувач піде далі.
-            // Якщо до того його переносив автомат — це скасування: вчимо «не чіпати».
-            if mid == Some(cur) && to.is_none() && !(early && quick_revert) {
+            // Якщо до того його переносив автомат — це скасування: вчимо «не чіпати». У полі пароля не вчимо нічого, і
+            // питаємо про це зараз, доки курсор ще в ньому: вчити почнемо, коли він може бути вже в наступному полі.
+            if mid == Some(cur) && to.is_none() && !(early && quick_revert) && password::known_not_password(st.fg as HWND) {
                 st.pending_learn = Some(PendingLearn { keys: keys.clone(), lang: cur, revert: early });
             }
             // Одна літера й пробіл: може знадобитись, якщо наступне слово виправлятимемо («d базу» -> «в базу»).
@@ -1123,6 +1161,7 @@ unsafe fn step(st: &mut State, vk: u32) -> Option<Job> {
             st.pending_learn = None;
             st.forget_word_marks();
             st.blind = false;
+            st.line_started = false;
             st.prev1 = None;
             None
         }

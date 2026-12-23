@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use layout_switcher::apps::toggle_in_list;
+use layout_switcher::textfile;
 
 /// Застосунок, у якому користувач востаннє набирав текст (його й пропонує меню).
 static CURRENT: Mutex<String> = Mutex::new(String::new());
@@ -22,7 +23,7 @@ fn file() -> Option<PathBuf> {
 
 /// Текст списку (порожній, якщо файлу ще нема).
 pub(crate) fn read() -> String {
-    file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+    file().and_then(|p| textfile::read(&p).ok()).unwrap_or_default()
 }
 
 pub(crate) fn generation() -> u32 {
@@ -45,19 +46,22 @@ pub(crate) fn current() -> Option<String> {
     CURRENT.lock().ok().map(|c| c.clone()).filter(|c| !c.is_empty())
 }
 
-/// Вимкнути або знову ввімкнути застосунок. `Ok(true)` — тепер вимкнено.
+/// Вимкнути або знову ввімкнути застосунок. `Ok(true)` — тепер вимкнено. Якщо список є, але не читається, нічого не
+/// змінюємо: інакше решта вимкнених застосунків зникла б.
 pub(crate) fn toggle(exe: &str) -> std::io::Result<bool> {
     let path = file().ok_or_else(|| std::io::Error::other("нема %APPDATA%"))?;
-    let (text, off) = toggle_in_list(&read(), exe);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    let current = match textfile::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let (text, off) = toggle_in_list(&current, exe);
     let body = if text.starts_with('#') {
         text
     } else {
         format!("# Застосунки, вимкнені з меню значка layout-switcher (одне ім'я exe на рядок).\n{text}")
     };
-    std::fs::write(&path, body)?;
+    textfile::write(&path, &body)?;
     GEN.fetch_add(1, Ordering::AcqRel);
     Ok(off)
 }

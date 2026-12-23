@@ -477,7 +477,7 @@ fn app_state(exe: &str) -> AppState {
 fn beside_exe_rules() -> AppRules {
     std::env::current_exe()
         .ok()
-        .and_then(|p| std::fs::read_to_string(p.with_file_name("apps-off.txt")).ok())
+        .and_then(|p| layout_switcher::textfile::read(&p.with_file_name("apps-off.txt")).ok())
         .map(|t| AppRules::from_user_list(&t))
         .unwrap_or_default()
 }

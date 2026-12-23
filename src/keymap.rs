@@ -117,7 +117,6 @@ pub fn char_for(k: Key, lang: Lang) -> char {
     }
 }
 
-/// Як виглядає послідовність клавіш у заданій розкладці.
 /// Місце клавіші на клавіатурі: (ряд, позиція в ряду). Ряди — цифровий, верхній, середній, нижній.
 fn key_pos(vk: u32) -> Option<(u8, u8)> {
     Some(match vk {
@@ -177,6 +176,7 @@ pub fn is_key_run(keys: &[Key], min: usize) -> bool {
     (step == 1 || step == -1) && pos.windows(2).all(|w| w[1].1 as i16 - w[0].1 as i16 == step)
 }
 
+/// Як виглядає послідовність клавіш у заданій розкладці.
 pub fn render(keys: &[Key], lang: Lang) -> String {
     keys.iter().map(|&k| char_for(k, lang)).collect()
 }

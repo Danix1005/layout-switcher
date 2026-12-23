@@ -258,6 +258,20 @@ pub fn verify_exe(data: &[u8], expected_size: u64, expected: &[u8; 32]) -> Resul
     Ok(())
 }
 
+/// Чи та це версія, яку обіцяє реліз. `file` — версія, записана в самому exe (FILEVERSION), її ставить збірка.
+/// Підпис доводить, хто зробив файл, але не котрий він: без цього під новим номером можна було б підкласти стару
+/// справжню версію — таку, що ще не вміє перевіряти підписи.
+pub fn verify_version(release: Version, file: Option<[u16; 4]>) -> Result<(), String> {
+    let Some([a, b, c, _]) = file else {
+        return Err("у завантаженому файлі нема номера версії".into());
+    };
+    let file = Version(a.into(), b.into(), c.into());
+    if file != release {
+        return Err(format!("реліз називається {release}, а всередині файлу — версія {file}"));
+    }
+    Ok(())
+}
+
 // ───────────────────────────── хто підписав ─────────────────────────────
 
 /// Власник сертифіката, яким підписано exe.
@@ -376,6 +390,15 @@ mod tests {
     fn good_json(tag: &str) -> String {
         let base = format!("https://github.com/acme/layout-switcher/releases/download/{tag}");
         release_json(tag, "Що нового", &format!("{base}/layout-switcher.exe"), &format!("{base}/SHA256SUMS"))
+    }
+
+    #[test]
+    fn version_inside_the_file_must_match_the_release() {
+        let v = Version(0, 9, 11);
+        assert!(verify_version(v, Some([0, 9, 11, 0])).is_ok());
+        assert!(verify_version(v, Some([0, 9, 9, 0])).unwrap_err().contains("0.9.9")); // стара підписана версія
+        assert!(verify_version(v, Some([0, 9, 12, 0])).is_err());
+        assert!(verify_version(v, None).is_err());
     }
 
     #[test]
